@@ -194,8 +194,13 @@ class MainActivity : ComponentActivity() {
             AppState.log("A task is already running. Tap Stop first.", LogLevel.WARN)
             return
         }
+        voice.pauseForAgent()
         val job = lifecycleScope.launch {
-            agent.runGoal(goal)
+            try {
+                agent.runGoal(goal)
+            } finally {
+                voice.onAgentFinished()
+            }
         }
         agent.attachJob(job)
     }

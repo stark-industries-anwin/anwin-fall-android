@@ -34,8 +34,8 @@ class GeminiAgent(
     private val onSpeak: (String) -> Unit,
 ) {
     private val client = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(22, TimeUnit.SECONDS)
         .build()
 
     @Volatile
@@ -78,25 +78,28 @@ class GeminiAgent(
             for (turn in 1..maxTurns) {
                 currentCoroutineContext().ensureActive()
                 val svc = AnwinAccessibilityService.active
-                val lowerGoal = cleanGoal.lowercase()
-                val fastLaunchOrChat = turn == 1 && (
-                    lowerGoal.startsWith("open ") ||
-                        lowerGoal.startsWith("launch ") ||
-                        lowerGoal in setOf("hi", "hello", "hey", "hi anwin", "who are you", "how are you")
-                    )
-                val snap = if (svc != null) {
-                    svc.readScreen(withScreenshot = store.sendScreenshots && !fastLaunchOrChat)
+                val needShot = shouldSendScreenshot(cleanGoal, turn, store.sendScreenshots)
+                val snap = if (svc != null && (needShot || turn >= 2)) {
+                    svc.readScreen(withScreenshot = needShot)
                 } else {
                     ScreenSnapshot(
                         foregroundPackage = "unknown",
                         blockedSensitive = false,
-                        uiSummary = "(Accessibility Service is not enabled; only planning and replies are available.)",
+                        uiSummary = if (svc == null) {
+                            "(Accessibility Service is not enabled; only planning and replies are available.)"
+                        } else {
+                            "(Screenshot skipped for fast response on this turn.)"
+                        },
                         screenshotBase64Jpeg = null,
                     )
                 }
-                val installedApps = svc?.listInstalledAppLabels(45).orEmpty()
+                val installedApps = if (needShot || looksLikeAppLaunch(cleanGoal)) {
+                    svc?.listInstalledAppLabels(45).orEmpty()
+                } else {
+                    emptyList()
+                }
 
-                val rawReply = callGemini(apiKey, model, cleanGoal, mode, snap, installedApps, history)
+                val rawReply = callGeminiWithFallback(apiKey, model, cleanGoal, mode, snap, installedApps, history)
                 val step = try {
                     ActionParser.parse(rawReply)
                 } catch (_: Exception) {
@@ -252,6 +255,42 @@ class GeminiAgent(
         }
     }
 
+    private class TransientApiException(message: String) : IllegalStateException(message)
+
+    private suspend fun callGeminiWithFallback(
+        apiKey: String,
+        primaryModel: String,
+        goal: String,
+        mode: String,
+        snap: ScreenSnapshot,
+        installedApps: List<String>,
+        history: List<String>,
+    ): String {
+        val candidates = fallbackModels(primaryModel)
+        var lastError: Exception? = null
+        for ((index, candidateModel) in candidates.withIndex()) {
+            currentCoroutineContext().ensureActive()
+            try {
+                return callGemini(apiKey, candidateModel, goal, mode, snap, installedApps, history)
+            } catch (exc: TransientApiException) {
+                lastError = exc
+                if (index < candidates.lastIndex) {
+                    val nextModel = candidates[index + 1]
+                    AppState.log("$candidateModel is busy; trying $nextModel...", LogLevel.WARN)
+                    delay(250L)
+                }
+            } catch (exc: java.io.IOException) {
+                lastError = exc
+                if (index < candidates.lastIndex) {
+                    val nextModel = candidates[index + 1]
+                    AppState.log("$candidateModel timed out; trying $nextModel...", LogLevel.WARN)
+                    delay(250L)
+                }
+            }
+        }
+        throw lastError ?: IllegalStateException("All Gemini models are temporarily unavailable.")
+    }
+
     private suspend fun callGemini(
         apiKey: String,
         model: String,
@@ -264,7 +303,6 @@ class GeminiAgent(
         val memories = store.getMemories()
         val memBlock = if (memories.isEmpty()) "(none)" else memories.joinToString("\n") { "- $it" }
         val histBlock = if (history.isEmpty()) "(first turn)" else history.takeLast(8).joinToString("\n")
-        val appsBlock = if (installedApps.isEmpty()) "(unavailable)" else installedApps.joinToString(", ")
 
         val sysPrompt = buildString {
             appendLine("You are Anwin Fall, a fast, warm, natural Android voice & screen assistant (powered by Gemini).")
@@ -283,8 +321,8 @@ class GeminiAgent(
             appendLine("""- done: {"summary":"brief result"}""")
             appendLine("""- fail: {"reason":"why it could not be completed"}""")
             appendLine("Conversation rules:")
-            appendLine("- For greetings, questions, advice, or 'what is on my screen', answer warmly and naturally in 'say' (1-2 sentences) and set action='done'.")
-            appendLine("- Never sound robotic. Speak directly to the user in 'say'.")
+            appendLine("- For greetings, questions, advice, or 'what is on my screen', answer warmly in 1 short sentence in 'say' and set action='done'.")
+            appendLine("- Keep 'say' brief and conversational so voice playback starts fast.")
             appendLine("- When the requested app is opened and no further step was asked, reply with action='done' on the next turn.")
             appendLine("- Never ask for or store passwords/OTPs. Use ask_confirm before payments, calls, SMS, uninstalls, or security changes.")
             appendLine("Mode=$mode")
@@ -293,8 +331,12 @@ class GeminiAgent(
 
         val userText = buildString {
             appendLine("USER GOAL: $goal")
-            appendLine("INSTALLED_APPS: $appsBlock")
-            appendLine("PREVIOUS STEPS:\n$histBlock")
+            if (installedApps.isNotEmpty()) {
+                appendLine("INSTALLED_APPS: ${installedApps.joinToString(", ")}")
+            }
+            if (history.isNotEmpty()) {
+                appendLine("PREVIOUS STEPS:\n$histBlock")
+            }
             appendLine("CURRENT SCREEN:\n${snap.uiSummary}")
         }
 
@@ -327,15 +369,72 @@ class GeminiAgent(
         client.newCall(req).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                throw IllegalStateException("Gemini API HTTP ${resp.code}: ${SafetyGuard.redactSecrets(body.take(220), apiKey)}")
+                val msg = extractErrorMessage(resp.code, body, apiKey)
+                if (resp.code in TRANSIENT_HTTP_CODES) {
+                    throw TransientApiException(msg)
+                }
+                throw IllegalStateException(msg)
             }
             extractCandidateText(JSONObject(body))
         }
     }
 
     companion object {
+        private val TRANSIENT_HTTP_CODES = setOf(429, 500, 502, 503, 504)
+        private val VISUAL_OR_ACTION_CUES = listOf(
+            "screen", "see", "look", "read", "what is this", "what's this", "where",
+            "tap", "click", "press", "scroll", "swipe", "type", "write", "find",
+            "search", "buy", "order", "send", "call", "message", "sms", "play",
+            "settings", "turn on", "turn off", "enable", "disable", "show me", "share",
+            "install", "uninstall", "back", "home", "notification", "button",
+        )
+
         internal fun safeModelName(model: String): String =
             model.replace(Regex("[^A-Za-z0-9._\\-]"), "")
+
+        internal fun looksLikeAppLaunch(goal: String): Boolean {
+            val lower = goal.trim().lowercase()
+            return lower.startsWith("open ") || lower.startsWith("launch ") || lower.startsWith("start ")
+        }
+
+        /**
+         * Avoid capturing and uploading a screenshot over mobile data when the user is
+         * just greeting, chatting, or launching an app on turn 1.
+         */
+        internal fun shouldSendScreenshot(goal: String, turn: Int, enabled: Boolean): Boolean {
+            if (!enabled) return false
+            if (turn >= 2) return true
+            val lower = goal.trim().lowercase()
+            if (looksLikeAppLaunch(lower) && !lower.contains(" and ") && !lower.contains(" then ")) {
+                return false
+            }
+            return VISUAL_OR_ACTION_CUES.any { cue -> lower.contains(cue) }
+        }
+
+        internal fun fallbackModels(primaryModel: String): List<String> {
+            val clean = safeModelName(primaryModel).ifEmpty { SecureStore.DEFAULT_MODEL }
+            return listOf(clean, "gemini-2.5-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite")
+                .distinct()
+                .take(3)
+        }
+
+        internal fun extractErrorMessage(code: Int, rawBody: String, apiKey: String): String {
+            val parsed = try {
+                val err = JSONObject(rawBody).optJSONObject("error")
+                val status = err?.optString("status", "").orEmpty().trim()
+                val msg = err?.optString("message", "").orEmpty().replace(Regex("\\s+"), " ").trim()
+                if (msg.isNotEmpty()) {
+                    val tag = if (status.isNotEmpty()) " ($status)" else ""
+                    "Gemini HTTP $code$tag: ${msg.take(180)}"
+                } else {
+                    null
+                }
+            } catch (_: Exception) {
+                null
+            }
+            val clean = parsed ?: "Gemini HTTP $code: ${rawBody.replace(Regex("\\s+"), " ").take(160)}"
+            return SafetyGuard.redactSecrets(clean, apiKey)
+        }
 
         /**
          * Build a generationConfig compatible with both Gemini 2.x and Gemini 3+/4+ models.

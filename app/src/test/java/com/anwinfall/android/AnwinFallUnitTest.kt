@@ -120,6 +120,30 @@ class AnwinFallUnitTest {
     }
 
     @Test
+    fun geminiSkipsScreenshotsForPureChatAndSimpleLaunch() {
+        assertFalse(GeminiAgent.shouldSendScreenshot("Gemini Hawa can you hear me", 1, true))
+        assertFalse(GeminiAgent.shouldSendScreenshot("Open Play Store", 1, true))
+        assertTrue(GeminiAgent.shouldSendScreenshot("What is on my screen?", 1, true))
+        assertTrue(GeminiAgent.shouldSendScreenshot("Tap the search button", 1, true))
+        assertTrue(GeminiAgent.shouldSendScreenshot("Open Play Store", 2, true))
+        assertFalse(GeminiAgent.shouldSendScreenshot("Tap search", 1, false))
+    }
+
+    @Test
+    fun geminiFormatsErrorsCleanlyAndBuildsFallbackList() {
+        val raw = """{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}"""
+        val msg = GeminiAgent.extractErrorMessage(503, raw, "secret-key")
+        assertTrue(msg.contains("HTTP 503 (UNAVAILABLE)"))
+        assertTrue(msg.contains("experiencing high demand"))
+        assertFalse(msg.contains("{"))
+
+        val models = GeminiAgent.fallbackModels("gemini-3.5-flash-lite")
+        assertEquals("gemini-3.5-flash-lite", models[0])
+        assertEquals(3, models.size)
+        assertEquals(models.size, models.distinct().size)
+    }
+
+    @Test
     fun updaterValidatesHttpsGitHubUrlsAndSha256() {
         assertTrue(
             GitHubAutoUpdater.isAllowedHttpsUrl(

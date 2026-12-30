@@ -39,6 +39,13 @@ class VoiceController(
     private var continuousMode = true
     private var lastRmsPushMs = 0L
     private var lastRmsVal = 0f
+    private var consecutiveErrors = 0
+    private var lastLoggedError = -1
+    private var sessionGen = 0
+    private var pendingRestart: Runnable? = null
+
+    @Volatile
+    private var agentBusy = false
 
     @Volatile
     private var ttsSpeaking = false
@@ -69,11 +76,58 @@ class VoiceController(
         }
     }
 
+    private fun cancelPendingRestart() {
+        pendingRestart?.let { mainHandler.removeCallbacks(it) }
+        pendingRestart = null
+    }
+
+    private fun scheduleRestart(delayMs: Long, recreate: Boolean = false) {
+        cancelPendingRestart()
+        if (!keepListening || !continuousMode) return
+        val runnable = Runnable {
+            pendingRestart = null
+            if (!keepListening) return@Runnable
+            if (recreate) {
+                destroyRecognizer()
+            }
+            beginSession()
+        }
+        pendingRestart = runnable
+        mainHandler.postDelayed(runnable, delayMs)
+    }
+
+    /** Pause mic cleanly while Gemini is thinking/acting so it never flickers or interrupts. */
+    fun pauseForAgent() {
+        agentBusy = true
+        sessionGen++
+        cancelPendingRestart()
+        mainHandler.post {
+            try {
+                recognizer?.cancel()
+            } catch (_: Exception) {
+                // Ignore if already idle.
+            }
+            lastRmsVal = 0f
+            AppState.update { it.copy(micRms = 0f) }
+        }
+    }
+
+    /** Resume hands-free mic once Gemini finishes its turn (after TTS completes if speaking). */
+    fun onAgentFinished() {
+        agentBusy = false
+        if (!keepListening || !continuousMode) return
+        if (!ttsSpeaking && System.currentTimeMillis() >= suppressUntilMs) {
+            AppState.setStatus("Listening...", LogLevel.OK)
+            scheduleRestart(450L)
+        }
+    }
+
     private fun onSpeechFinished() {
         ttsSpeaking = false
-        suppressUntilMs = System.currentTimeMillis() + 650L
-        if (keepListening && continuousMode) {
-            mainHandler.postDelayed({ beginSession() }, 700L)
+        suppressUntilMs = System.currentTimeMillis() + 550L
+        if (keepListening && continuousMode && !agentBusy) {
+            AppState.setStatus("Listening...", LogLevel.OK)
+            scheduleRestart(600L)
         }
     }
 
@@ -82,40 +136,67 @@ class VoiceController(
     fun start(continuous: Boolean) {
         continuousMode = continuous
         keepListening = true
+        consecutiveErrors = 0
+        lastLoggedError = -1
+        agentBusy = AppState.state.value.isRunning
         AppState.update { it.copy(isListening = true) }
-        AppState.setStatus("Listening...", LogLevel.OK)
+        if (!agentBusy && !ttsSpeaking) {
+            AppState.setStatus("Listening...", LogLevel.OK)
+        }
         AppState.log("Voice mic ON.", LogLevel.OK)
-        mainHandler.post { beginSession() }
+        if (!agentBusy && !ttsSpeaking) {
+            scheduleRestart(80L)
+        }
     }
 
     fun stop() {
         keepListening = false
+        agentBusy = false
         ttsSpeaking = false
+        sessionGen++
+        cancelPendingRestart()
         geminiSpeaker.stop()
+        lastRmsVal = 0f
         AppState.update { it.copy(isListening = false, micRms = 0f) }
         AppState.log("Voice mic OFF.", LogLevel.INFO)
         mainHandler.post { destroyRecognizer() }
     }
 
     private fun destroyRecognizer() {
-        try {
-            recognizer?.stopListening()
-            recognizer?.cancel()
-            recognizer?.destroy()
-        } catch (_: Exception) {
-            // Recognizer may already be released.
-        }
+        val rec = recognizer ?: return
         recognizer = null
+        try {
+            rec.stopListening()
+        } catch (_: Exception) {
+            // Already stopped.
+        }
+        try {
+            rec.cancel()
+        } catch (_: Exception) {
+            // Already cancelled.
+        }
+        try {
+            rec.destroy()
+        } catch (_: Exception) {
+            // Already destroyed.
+        }
     }
 
     fun speak(message: String) {
         val clean = message.trim()
         if (clean.isEmpty()) return
         ttsSpeaking = true
-        suppressUntilMs = System.currentTimeMillis() + 2500L
+        suppressUntilMs = System.currentTimeMillis() + 1800L
+        sessionGen++
+        cancelPendingRestart()
         mainHandler.post {
-            destroyRecognizer()
+            try {
+                recognizer?.cancel()
+            } catch (_: Exception) {
+                // Ignore if already idle.
+            }
             geminiSpeaker.stop()
+            lastRmsVal = 0f
             AppState.update { it.copy(micRms = 0f) }
         }
 
@@ -161,33 +242,34 @@ class VoiceController(
         }
     }
 
-    private fun beginSession() {
-        if (!keepListening) return
-        if (ttsSpeaking || System.currentTimeMillis() < suppressUntilMs) {
-            mainHandler.postDelayed({ beginSession() }, 350L)
-            return
-        }
-        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-            AppState.log("Speech recognition service unavailable on this device.", LogLevel.WARN)
-            stop()
-            return
-        }
-        destroyRecognizer()
+    private fun ensureRecognizer(): SpeechRecognizer {
+        recognizer?.let { return it }
         val rec = SpeechRecognizer.createSpeechRecognizer(context)
         recognizer = rec
         rec.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) = Unit
-            override fun onBeginningOfSpeech() = Unit
+            override fun onReadyForSpeech(params: Bundle?) {
+                if (keepListening && !agentBusy && !ttsSpeaking) {
+                    AppState.setStatus("Listening...", LogLevel.OK)
+                }
+            }
+
+            override fun onBeginningOfSpeech() {
+                consecutiveErrors = 0
+                lastLoggedError = -1
+            }
+
             override fun onBufferReceived(buffer: ByteArray?) = Unit
+
             override fun onEndOfSpeech() {
                 lastRmsVal = 0f
                 AppState.update { it.copy(micRms = 0f) }
             }
 
             override fun onRmsChanged(rmsdB: Float) {
+                if (!keepListening || agentBusy || ttsSpeaking) return
                 val now = System.currentTimeMillis()
                 val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
-                if (now - lastRmsPushMs >= 140L && abs(normalized - lastRmsVal) >= 0.06f) {
+                if (now - lastRmsPushMs >= 160L && abs(normalized - lastRmsVal) >= 0.08f) {
                     lastRmsPushMs = now
                     lastRmsVal = normalized
                     AppState.update { it.copy(micRms = normalized) }
@@ -195,51 +277,164 @@ class VoiceController(
             }
 
             override fun onError(error: Int) {
+                val activeGen = sessionGen
                 lastRmsVal = 0f
                 AppState.update { it.copy(micRms = 0f) }
-                if (keepListening && continuousMode) {
-                    mainHandler.postDelayed({ beginSession() }, 650L)
-                } else {
-                    stop()
+                if (!keepListening || agentBusy || ttsSpeaking) return
+                if (activeGen != sessionGen) return
+
+                when (error) {
+                    SpeechRecognizer.ERROR_NO_MATCH,
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
+                    -> {
+                        // Normal silence: reuse the exact same SpeechRecognizer with a gentle pause.
+                        consecutiveErrors = 0
+                        lastLoggedError = -1
+                        if (continuousMode) scheduleRestart(400L, recreate = false) else stop()
+                    }
+
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> {
+                        AppState.log("Microphone permission required.", LogLevel.WARN)
+                        stop()
+                    }
+
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                        consecutiveErrors++
+                        val waitMs = (1600L * consecutiveErrors).coerceAtMost(4500L)
+                        if (lastLoggedError != error) {
+                            lastLoggedError = error
+                            AppState.log("Mic busy; pausing briefly before retrying...", LogLevel.INFO)
+                        }
+                        if (continuousMode) scheduleRestart(waitMs, recreate = true) else stop()
+                    }
+
+                    SpeechRecognizer.ERROR_AUDIO -> {
+                        consecutiveErrors++
+                        if (consecutiveErrors >= 3) {
+                            AppState.log("Microphone hardware busy or unavailable. Tap Talk to retry.", LogLevel.WARN)
+                            stop()
+                        } else if (continuousMode) {
+                            scheduleRestart(1800L, recreate = true)
+                        } else {
+                            stop()
+                        }
+                    }
+
+                    SpeechRecognizer.ERROR_NETWORK,
+                    SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+                    SpeechRecognizer.ERROR_SERVER,
+                    SpeechRecognizer.ERROR_CLIENT,
+                    -> {
+                        consecutiveErrors++
+                        val waitMs = when (consecutiveErrors) {
+                            1 -> 1500L
+                            2 -> 2500L
+                            else -> 4500L
+                        }
+                        if (lastLoggedError != error) {
+                            lastLoggedError = error
+                            val label = when (error) {
+                                SpeechRecognizer.ERROR_NETWORK,
+                                SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+                                -> "Weak network for speech recognition; retrying..."
+                                else -> "Speech service reset; retrying..."
+                            }
+                            AppState.log(label, LogLevel.INFO)
+                        }
+                        val mustRecreate = error == SpeechRecognizer.ERROR_CLIENT || error == SpeechRecognizer.ERROR_SERVER
+                        if (continuousMode) scheduleRestart(waitMs, recreate = mustRecreate) else stop()
+                    }
+
+                    else -> {
+                        consecutiveErrors++
+                        if (continuousMode) scheduleRestart(1500L, recreate = false) else stop()
+                    }
+                }
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                if (!keepListening || agentBusy || ttsSpeaking) return
+                val partial = partialResults
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                    ?.trim()
+                    .orEmpty()
+                if (partial.isNotEmpty()) {
+                    AppState.setStatus(partial.take(16), LogLevel.SAY)
                 }
             }
 
             override fun onResults(results: Bundle?) {
+                consecutiveErrors = 0
+                lastLoggedError = -1
                 val text = results
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull()
                     ?.trim()
                     .orEmpty()
-                val suppressed = ttsSpeaking || System.currentTimeMillis() < suppressUntilMs
+                val suppressed = ttsSpeaking || agentBusy || System.currentTimeMillis() < suppressUntilMs
                 if (text.isNotEmpty()) {
                     val lower = text.lowercase()
                     if (lower == "stop" || lower == "stop listening" || lower == "cancel") {
                         AppState.triggerStopTask()
+                        return
                     } else if (!suppressed && !AppState.state.value.isRunning) {
+                        // Pause immediately while Gemini handles this command.
+                        pauseForAgent()
                         onTranscript(text)
+                        return
                     }
                 }
-                if (keepListening && continuousMode) {
-                    mainHandler.postDelayed({ beginSession() }, 600L)
-                } else {
+                if (keepListening && continuousMode && !agentBusy && !ttsSpeaking) {
+                    scheduleRestart(450L, recreate = false)
+                } else if (!continuousMode) {
                     stop()
                 }
             }
 
-            override fun onPartialResults(partialResults: Bundle?) = Unit
             override fun onEvent(eventType: Int, params: Bundle?) = Unit
         })
+        return rec
+    }
+
+    private fun beginSession() {
+        if (!keepListening || agentBusy || ttsSpeaking) return
+        if (System.currentTimeMillis() < suppressUntilMs) {
+            scheduleRestart(350L, recreate = false)
+            return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+            AppState.log("Speech recognition service unavailable on this device.", LogLevel.WARN)
+            stop()
+            return
+        }
+        sessionGen++
+        val rec = try {
+            ensureRecognizer()
+        } catch (exc: Exception) {
+            AppState.log("Could not initialize microphone: ${exc.message}", LogLevel.ERR)
+            stop()
+            return
+        }
 
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MS, 1600L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MS, 1200L)
         }
         try {
             rec.startListening(intent)
         } catch (exc: Exception) {
-            AppState.log("Could not start microphone: ${exc.message}", LogLevel.ERR)
-            stop()
+            consecutiveErrors++
+            if (consecutiveErrors >= 3) {
+                AppState.log("Could not start microphone: ${exc.message}", LogLevel.ERR)
+                stop()
+            } else {
+                scheduleRestart(1500L, recreate = true)
+            }
         }
     }
 }

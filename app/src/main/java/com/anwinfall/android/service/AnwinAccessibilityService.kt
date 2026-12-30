@@ -201,8 +201,8 @@ class AnwinAccessibilityService : AccessibilityService() {
 
     private fun encodeBitmap(raw: Bitmap): String {
         val longest = maxOf(raw.width, raw.height)
-        val scaled = if (longest > 768) {
-            val scale = 768f / longest
+        val scaled = if (longest > 512) {
+            val scale = 512f / longest
             Bitmap.createScaledBitmap(
                 raw,
                 (raw.width * scale).toInt().coerceAtLeast(1),
@@ -213,7 +213,7 @@ class AnwinAccessibilityService : AccessibilityService() {
             raw
         }
         val stream = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 60, stream)
+        scaled.compress(Bitmap.CompressFormat.JPEG, 50, stream)
         if (scaled !== raw) scaled.recycle()
         raw.recycle()
         return Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)
