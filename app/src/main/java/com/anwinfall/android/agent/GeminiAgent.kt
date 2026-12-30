@@ -1,0 +1,300 @@
+package com.anwinfall.android.agent
+
+import com.anwinfall.android.data.AppState
+import com.anwinfall.android.data.LogLevel
+import com.anwinfall.android.data.PendingConfirmation
+import com.anwinfall.android.security.SafetyGuard
+import com.anwinfall.android.security.SecureStore
+import com.anwinfall.android.service.AnwinAccessibilityService
+import com.anwinfall.android.service.ScreenSnapshot
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+/**
+ * Multi-turn Gemini voice-and-screen agent for Android.
+ *
+ * API keys are transmitted strictly in the `x-goog-api-key` HTTP header (never
+ * in the URL) and redacted from every log message.
+ */
+class GeminiAgent(
+    private val store: SecureStore,
+    private val onSpeak: (String) -> Unit,
+) {
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .build()
+
+    @Volatile
+    private var activeJob: Job? = null
+
+    fun attachJob(job: Job) {
+        activeJob = job
+    }
+
+    fun cancel() {
+        activeJob?.cancel()
+        activeJob = null
+        AppState.state.value.pendingConfirmation?.deferred?.complete(false)
+        AppState.update { it.copy(isRunning = false, pendingConfirmation = null) }
+        AppState.setStatus("Stopped", LogLevel.WARN)
+    }
+
+    suspend fun runGoal(goal: String) {
+        val cleanGoal = goal.trim()
+        if (cleanGoal.isEmpty()) return
+
+        val apiKey = store.getApiKey().trim()
+        if (apiKey.isEmpty()) {
+            AppState.log("Missing Gemini API key. Add it in the Voice & Models tab.", LogLevel.WARN)
+            AppState.setStatus("Key needed", LogLevel.WARN)
+            return
+        }
+
+        val mode = store.mode
+        val model = store.model
+        val maxTurns = store.maxTurns
+        val history = mutableListOf<String>()
+
+        AppState.update { it.copy(isRunning = true) }
+        AppState.setStatus("Thinking...", LogLevel.SAY)
+        AppState.log("Goal ($mode): $cleanGoal", LogLevel.INFO)
+
+        try {
+            for (turn in 1..maxTurns) {
+                currentCoroutineContext().ensureActive()
+                val svc = AnwinAccessibilityService.active
+                val snap = if (svc != null) {
+                    svc.readScreen(withScreenshot = store.sendScreenshots)
+                } else {
+                    ScreenSnapshot(
+                        foregroundPackage = "unknown",
+                        blockedSensitive = false,
+                        uiSummary = "(Accessibility Service is not enabled; only planning and replies are available.)",
+                        screenshotBase64Jpeg = null,
+                    )
+                }
+
+                val rawReply = callGemini(apiKey, model, cleanGoal, mode, snap, history)
+                val step = try {
+                    ActionParser.parse(rawReply)
+                } catch (_: Exception) {
+                    val safeSnippet = SafetyGuard.redactSecrets(rawReply.take(180), apiKey)
+                    AppState.log("Could not parse model reply: $safeSnippet", LogLevel.WARN)
+                    history.add("Turn $turn: invalid JSON returned.")
+                    continue
+                }
+
+                if (step.say.isNotEmpty()) {
+                    val safeSay = SafetyGuard.redactSecrets(step.say, apiKey)
+                    AppState.log("Anwin: $safeSay", LogLevel.SAY)
+                    if (store.speakReplies) onSpeak(safeSay)
+                }
+
+                if (step.action is AgentAction.Done) {
+                    AppState.log("Done: ${step.action.summary}", LogLevel.OK)
+                    AppState.setStatus("Done", LogLevel.OK)
+                    return
+                }
+                if (step.action is AgentAction.Fail) {
+                    AppState.log("Stopped: ${step.action.reason}", LogLevel.WARN)
+                    AppState.setStatus("Idle", LogLevel.WARN)
+                    return
+                }
+                if (step.action is AgentAction.Remember) {
+                    val saved = store.addMemory(step.action.note)
+                    if (saved) {
+                        AppState.update { it.copy(memoryCount = store.getMemories().size) }
+                        AppState.log("Saved memory: ${step.action.note}", LogLevel.OK)
+                    } else {
+                        AppState.log("Refused saving sensitive/empty note to memory.", LogLevel.WARN)
+                    }
+                    history.add("Turn $turn: remembered note.")
+                    continue
+                }
+
+                // Dry-run & Guide modes never dispatch real taps, swipes, or typing.
+                if (mode == SecureStore.MODE_DRY_RUN) {
+                    AppState.log("[dry-run] Planned: ${step.rawActionName} ${step.rawTextArg}", LogLevel.INFO)
+                    AppState.setStatus("Planned (dry-run)", LogLevel.OK)
+                    return
+                }
+                if (mode == SecureStore.MODE_GUIDE) {
+                    val hint = step.thought.ifBlank { "${step.rawActionName} ${step.rawTextArg}" }
+                    AppState.log("[guide] Next step: $hint", LogLevel.INFO)
+                    AppState.setStatus("Guided", LogLevel.OK)
+                    return
+                }
+
+                // Control mode: enforce password/banking guard and critical confirmations.
+                if (snap.blockedSensitive) {
+                    AppState.log("Blocked action on sensitive app (${snap.foregroundPackage}).", LogLevel.WARN)
+                    AppState.setStatus("Protected", LogLevel.WARN)
+                    return
+                }
+
+                val critical = SafetyGuard.criticalReason(
+                    action = step.rawActionName,
+                    text = step.rawTextArg,
+                    thought = step.thought,
+                    uiContext = snap.uiSummary,
+                )
+                if (critical != null || !store.autoApproveSafe) {
+                    val title = if (critical != null) "Confirm Sensitive Action" else "Allow Action?"
+                    val reason = critical ?: "Perform '${step.rawActionName}' ${step.rawTextArg}".trim()
+                    val approved = askUserConfirm(title, reason)
+                    if (!approved) {
+                        AppState.log("User cancelled action: ${step.rawActionName}", LogLevel.WARN)
+                        AppState.setStatus("Cancelled", LogLevel.WARN)
+                        return
+                    }
+                }
+
+                if (step.action is AgentAction.AskConfirm) {
+                    history.add("Turn $turn: user confirmed '${step.action.reason}'.")
+                    continue
+                }
+
+                if (svc == null) {
+                    AppState.log("Enable Accessibility Service in Safety & System to control the phone.", LogLevel.WARN)
+                    AppState.setStatus("Needs Access", LogLevel.WARN)
+                    return
+                }
+
+                AppState.setStatus("Acting...", LogLevel.OK)
+                val ok = executeAction(svc, step.action)
+                val outcome = if (ok) "ok" else "failed"
+                AppState.log("Action ${step.rawActionName} (${step.rawTextArg}) -> $outcome", if (ok) LogLevel.OK else LogLevel.WARN)
+                history.add("Turn $turn: ${step.rawActionName}(${step.rawTextArg}) -> $outcome")
+                delay(700L)
+            }
+            AppState.log("Reached max turns ($maxTurns).", LogLevel.WARN)
+            AppState.setStatus("Max turns", LogLevel.WARN)
+        } catch (_: CancellationException) {
+            AppState.log("Task stopped by user.", LogLevel.WARN)
+            AppState.setStatus("Stopped", LogLevel.WARN)
+        } catch (exc: Exception) {
+            val safeErr = SafetyGuard.redactSecrets(exc.message ?: exc.javaClass.simpleName, apiKey)
+            AppState.log("Error: $safeErr", LogLevel.ERR)
+            AppState.setStatus("Error", LogLevel.ERR)
+        } finally {
+            AppState.update { it.copy(isRunning = false, pendingConfirmation = null) }
+            activeJob = null
+        }
+    }
+
+    private suspend fun executeAction(svc: AnwinAccessibilityService, action: AgentAction): Boolean = when (action) {
+        is AgentAction.Tap -> svc.tapAt(action.x, action.y)
+        is AgentAction.Swipe -> svc.swipeLine(action.x1, action.y1, action.x2, action.y2, action.durationMs)
+        is AgentAction.Scroll -> if (action.direction == "up") {
+            svc.swipeLine(500f, 300f, 500f, 780f, 320L)
+        } else {
+            svc.swipeLine(500f, 780f, 500f, 280f, 320L)
+        }
+        is AgentAction.TypeText -> svc.enterText(action.text)
+        is AgentAction.Press -> svc.globalKey(action.key)
+        is AgentAction.OpenApp -> svc.openApp(action.name) != null
+        is AgentAction.Wait -> {
+            delay(action.ms)
+            true
+        }
+        else -> true
+    }
+
+    private suspend fun askUserConfirm(title: String, reason: String): Boolean {
+        val deferred = CompletableDeferred<Boolean>()
+        AppState.update {
+            it.copy(pendingConfirmation = PendingConfirmation(title, reason, deferred))
+        }
+        return try {
+            deferred.await()
+        } finally {
+            AppState.update { it.copy(pendingConfirmation = null) }
+        }
+    }
+
+    private suspend fun callGemini(
+        apiKey: String,
+        model: String,
+        goal: String,
+        mode: String,
+        snap: ScreenSnapshot,
+        history: List<String>,
+    ): String = withContext(Dispatchers.IO) {
+        val memories = store.getMemories()
+        val memBlock = if (memories.isEmpty()) "(none)" else memories.joinToString("\n") { "- $it" }
+        val histBlock = if (history.isEmpty()) "(first turn)" else history.takeLast(8).joinToString("\n")
+
+        val sysPrompt = buildString {
+            appendLine("You are Anwin Fall, a careful Android voice and screen assistant.")
+            appendLine("Respond ONLY with one valid JSON object matching:")
+            appendLine("""{"thought":"short reason","say":"brief reply to user","action":"tap|swipe|scroll|type|press|open_app|wait|remember|ask_confirm|done|fail","args":{}}""")
+            appendLine("Coordinates x,y are normalized integers from 0 to 1000.")
+            appendLine("Never ask for or store passwords/OTPs. Use ask_confirm before payments, calls, SMS, uninstalls, or security changes.")
+            appendLine("Mode=$mode")
+            appendLine("Saved memories:\n$memBlock")
+        }
+
+        val userText = buildString {
+            appendLine("USER GOAL: $goal")
+            appendLine("PREVIOUS STEPS:\n$histBlock")
+            appendLine("CURRENT SCREEN:\n${snap.uiSummary}")
+        }
+
+        val parts = JSONArray().put(JSONObject().put("text", userText))
+        if (snap.screenshotBase64Jpeg != null) {
+            parts.put(
+                JSONObject().put(
+                    "inline_data",
+                    JSONObject()
+                        .put("mime_type", "image/jpeg")
+                        .put("data", snap.screenshotBase64Jpeg)
+                )
+            )
+        }
+
+        val payload = JSONObject()
+            .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sysPrompt))))
+            .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
+            .put(
+                "generationConfig",
+                JSONObject()
+                    .put("temperature", 0.2)
+                    .put("responseMimeType", "application/json")
+            )
+
+        val safeModel = model.replace(Regex("[^A-Za-z0-9._\\-]"), "")
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/$safeModel:generateContent"
+        val req = Request.Builder()
+            .url(url)
+            .addHeader("x-goog-api-key", apiKey)
+            .addHeader("Content-Type", "application/json")
+            .post(payload.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("Gemini API HTTP ${resp.code}: ${SafetyGuard.redactSecrets(body.take(220), apiKey)}")
+            }
+            val root = JSONObject(body)
+            val candidates = root.optJSONArray("candidates") ?: throw IllegalStateException("No candidates in Gemini response.")
+            val content = candidates.optJSONObject(0)?.optJSONObject("content")
+            val text = content?.optJSONArray("parts")?.optJSONObject(0)?.optString("text", "")
+            text?.takeIf { it.isNotBlank() } ?: throw IllegalStateException("Empty Gemini response.")
+        }
+    }
+}

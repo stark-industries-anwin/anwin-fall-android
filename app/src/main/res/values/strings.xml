@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Anwin Fall</string>
+    <string name="accessibility_service_label">Anwin Fall Screen &amp; Voice Control</string>
+    <string name="accessibility_service_description">Allows Anwin Fall to read visible UI elements (never password fields), take guarded screenshots when requested, and perform tap/swipe/type actions you approve. Blocked automatically on password managers and sensitive banking apps.</string>
+</resources>
