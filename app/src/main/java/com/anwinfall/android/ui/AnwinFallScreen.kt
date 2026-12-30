@@ -399,6 +399,14 @@ private fun DashboardTab(
                 SectionLabel("TASK COMMAND")
                 ModeChipRow(activeMode = ui.activeMode, onSelect = onSetMode)
             }
+            if (ui.activeMode == SecureStore.MODE_DRY_RUN) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Plan mode only previews actions. Tap Control to open apps & tap on screen.",
+                    color = StudioColors.Warn,
+                    fontSize = 11.sp,
+                )
+            }
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = promptText,

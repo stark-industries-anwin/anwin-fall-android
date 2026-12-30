@@ -9,6 +9,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import com.anwinfall.android.data.AppState
 import com.anwinfall.android.data.LogLevel
 import java.util.Locale
@@ -27,13 +28,39 @@ class VoiceController(
     private var ttsReady = false
     private var keepListening = false
     private var continuousMode = true
+    @Volatile
+    private var ttsSpeaking = false
+    @Volatile
+    private var suppressUntilMs = 0L
 
     init {
         tts = TextToSpeech(context.applicationContext) { status ->
             ttsReady = status == TextToSpeech.SUCCESS
             if (ttsReady) {
                 tts?.language = Locale.getDefault()
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {
+                        ttsSpeaking = true
+                    }
+
+                    override fun onDone(utteranceId: String?) {
+                        onSpeechFinished()
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        onSpeechFinished()
+                    }
+                })
             }
+        }
+    }
+
+    private fun onSpeechFinished() {
+        ttsSpeaking = false
+        suppressUntilMs = System.currentTimeMillis() + 700L
+        if (keepListening && continuousMode) {
+            mainHandler.postDelayed({ beginSession() }, 750L)
         }
     }
 
@@ -52,22 +79,29 @@ class VoiceController(
         keepListening = false
         AppState.update { it.copy(isListening = false, micRms = 0f) }
         AppState.log("Voice mic OFF.", LogLevel.INFO)
-        mainHandler.post {
-            try {
-                recognizer?.stopListening()
-                recognizer?.cancel()
-                recognizer?.destroy()
-            } catch (_: Exception) {
-                // Recognizer may already be released.
-            }
-            recognizer = null
+        mainHandler.post { destroyRecognizer() }
+    }
+
+    private fun destroyRecognizer() {
+        try {
+            recognizer?.stopListening()
+            recognizer?.cancel()
+            recognizer?.destroy()
+        } catch (_: Exception) {
+            // Recognizer may already be released.
         }
+        recognizer = null
     }
 
     fun speak(message: String) {
         val clean = message.trim()
         if (!ttsReady || clean.isEmpty()) return
+        ttsSpeaking = true
+        suppressUntilMs = System.currentTimeMillis() + 2000L
         mainHandler.post {
+            // Pause the mic while Anwin Fall speaks so it never hears its own reply.
+            destroyRecognizer()
+            AppState.update { it.copy(micRms = 0f) }
             tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "anwin_reply")
         }
     }
@@ -88,16 +122,16 @@ class VoiceController(
 
     private fun beginSession() {
         if (!keepListening) return
+        if (ttsSpeaking || System.currentTimeMillis() < suppressUntilMs) {
+            mainHandler.postDelayed({ beginSession() }, 400L)
+            return
+        }
         if (!SpeechRecognizer.isRecognitionAvailable(context)) {
             AppState.log("Speech recognition service unavailable on this device.", LogLevel.WARN)
             stop()
             return
         }
-        try {
-            recognizer?.destroy()
-        } catch (_: Exception) {
-            // Safe cleanup before rebuilding recognizer.
-        }
+        destroyRecognizer()
         val rec = SpeechRecognizer.createSpeechRecognizer(context)
         recognizer = rec
         rec.setRecognitionListener(object : RecognitionListener {
@@ -128,16 +162,17 @@ class VoiceController(
                     ?.firstOrNull()
                     ?.trim()
                     .orEmpty()
+                val suppressed = ttsSpeaking || System.currentTimeMillis() < suppressUntilMs
                 if (text.isNotEmpty()) {
                     val lower = text.lowercase()
                     if (lower == "stop" || lower == "stop listening" || lower == "cancel") {
                         AppState.triggerStopTask()
-                    } else {
+                    } else if (!suppressed && !AppState.state.value.isRunning) {
                         onTranscript(text)
                     }
                 }
                 if (keepListening && continuousMode) {
-                    mainHandler.postDelayed({ beginSession() }, 450L)
+                    mainHandler.postDelayed({ beginSession() }, 600L)
                 } else {
                     stop()
                 }

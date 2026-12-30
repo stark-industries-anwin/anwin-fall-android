@@ -52,6 +52,18 @@ class AnwinFallUnitTest {
     }
 
     @Test
+    fun actionParserAcceptsOpenAppAliases() {
+        val s1 = ActionParser.parse("""{"thought":"open","say":"ok","action":"open_app","args":{"app":"Play Store"}}""")
+        assertEquals("Play Store", (s1.action as AgentAction.OpenApp).name)
+
+        val s2 = ActionParser.parse("""{"thought":"open","say":"ok","action":"open_app","args":{"package":"com.android.vending"}}""")
+        assertEquals("com.android.vending", (s2.action as AgentAction.OpenApp).name)
+
+        val s3 = ActionParser.parse("""{"thought":"open","say":"ok","action":"open_app","args":{"app_name":"YouTube"}}""")
+        assertEquals("YouTube", (s3.action as AgentAction.OpenApp).name)
+    }
+
+    @Test
     fun updaterValidatesHttpsGitHubUrlsAndSha256() {
         assertTrue(
             GitHubAutoUpdater.isAllowedHttpsUrl(

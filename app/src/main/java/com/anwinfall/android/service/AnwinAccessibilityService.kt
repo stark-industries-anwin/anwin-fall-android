@@ -264,8 +264,19 @@ class AnwinAccessibilityService : AccessibilityService() {
     }
 
     fun openApp(nameOrPkg: String): String? {
-        val q = nameOrPkg.trim().lowercase()
-        if (q.isEmpty()) return null
+        val raw = nameOrPkg.trim().lowercase()
+        if (raw.isEmpty()) return null
+        val compact = raw.replace(Regex("[^a-z0-9]"), "")
+        val aliasPkg = when (compact) {
+            "playstore", "googleplay", "googleplaystore" -> "com.android.vending"
+            "youtube" -> "com.google.android.youtube"
+            "chrome", "googlechrome" -> "com.android.chrome"
+            "gmail" -> "com.google.android.gm"
+            "maps", "googlemaps" -> "com.google.android.apps.maps"
+            "whatsapp" -> "com.whatsapp"
+            "settings" -> "com.android.settings"
+            else -> null
+        }
         val pm = packageManager
         val probe = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val entries = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -274,20 +285,27 @@ class AnwinAccessibilityService : AccessibilityService() {
             @Suppress("DEPRECATION")
             pm.queryIntentActivities(probe, 0)
         }
-        val picked = entries.firstOrNull {
-            it.loadLabel(pm).toString().trim().lowercase() == q || it.activityInfo.packageName.lowercase() == q
-        } ?: entries.firstOrNull {
-            it.loadLabel(pm).toString().lowercase().contains(q) || it.activityInfo.packageName.lowercase().contains(q)
-        } ?: return null
+        val candidates = entries.map { info ->
+            val label = info.loadLabel(pm).toString().trim()
+            val labelLow = label.lowercase()
+            val labelCompact = labelLow.replace(Regex("[^a-z0-9]"), "")
+            val pkgLow = info.activityInfo.packageName.lowercase()
+            Triple(info, label, Triple(labelLow, labelCompact, pkgLow))
+        }
+        val picked = (aliasPkg?.let { target -> candidates.firstOrNull { it.third.third == target } })
+            ?: candidates.firstOrNull { it.third.first == raw || it.third.third == raw || it.third.second == compact }
+            ?: candidates.firstOrNull { it.third.first.contains(raw) || it.third.second.contains(compact) || it.third.third.contains(raw) }
+            ?: candidates.firstOrNull { it.third.second.length >= 4 && compact.contains(it.third.second) }
+            ?: return null
 
-        val pkg = picked.activityInfo.packageName
+        val pkg = picked.first.activityInfo.packageName
         if (::prefs.isInitialized && prefs.guardSensitiveApps && SafetyGuard.isSensitivePackage(pkg)) {
             AppState.log("Sensitive app launch blocked: $pkg", LogLevel.WARN)
             return null
         }
         val launch = pm.getLaunchIntentForPackage(pkg)?.apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) } ?: return null
         startActivity(launch)
-        return picked.loadLabel(pm).toString()
+        return picked.second
     }
 
     companion object {

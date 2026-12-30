@@ -128,13 +128,16 @@ class GeminiAgent(
 
                 // Dry-run & Guide modes never dispatch real taps, swipes, or typing.
                 if (mode == SecureStore.MODE_DRY_RUN) {
-                    AppState.log("[dry-run] Planned: ${step.rawActionName} ${step.rawTextArg}", LogLevel.INFO)
-                    AppState.setStatus("Planned (dry-run)", LogLevel.OK)
+                    AppState.log(
+                        "[Plan mode] Would run: ${step.rawActionName} ${step.rawTextArg}. Tap 'Control' above to actually run it.",
+                        LogLevel.WARN
+                    )
+                    AppState.setStatus("Plan only", LogLevel.WARN)
                     return
                 }
                 if (mode == SecureStore.MODE_GUIDE) {
                     val hint = step.thought.ifBlank { "${step.rawActionName} ${step.rawTextArg}" }
-                    AppState.log("[guide] Next step: $hint", LogLevel.INFO)
+                    AppState.log("[Guide] Next step: $hint", LogLevel.INFO)
                     AppState.setStatus("Guided", LogLevel.OK)
                     return
                 }
@@ -144,6 +147,12 @@ class GeminiAgent(
                     AppState.log("Blocked action on sensitive app (${snap.foregroundPackage}).", LogLevel.WARN)
                     AppState.setStatus("Protected", LogLevel.WARN)
                     return
+                }
+
+                if (step.action is AgentAction.OpenApp && step.action.name.isBlank()) {
+                    AppState.log("Model did not specify which app to open; retrying...", LogLevel.WARN)
+                    history.add("Turn $turn: open_app failed because args.name was empty. Provide args.name like {\"name\":\"Play Store\"}.")
+                    continue
                 }
 
                 val critical = SafetyGuard.criticalReason(
@@ -169,7 +178,7 @@ class GeminiAgent(
                 }
 
                 if (svc == null) {
-                    AppState.log("Enable Accessibility Service in Safety & System to control the phone.", LogLevel.WARN)
+                    AppState.log("Enable Accessibility Service in Safety tab to control the phone.", LogLevel.WARN)
                     AppState.setStatus("Needs Access", LogLevel.WARN)
                     return
                 }
@@ -206,7 +215,16 @@ class GeminiAgent(
         }
         is AgentAction.TypeText -> svc.enterText(action.text)
         is AgentAction.Press -> svc.globalKey(action.key)
-        is AgentAction.OpenApp -> svc.openApp(action.name) != null
+        is AgentAction.OpenApp -> {
+            val opened = svc.openApp(action.name)
+            if (opened != null) {
+                AppState.log("Opened app: $opened", LogLevel.OK)
+                true
+            } else {
+                AppState.log("App not found or blocked: '${action.name}'", LogLevel.WARN)
+                false
+            }
+        }
         is AgentAction.Wait -> {
             delay(action.ms)
             true
@@ -241,9 +259,21 @@ class GeminiAgent(
         val sysPrompt = buildString {
             appendLine("You are Anwin Fall, a careful Android voice and screen assistant.")
             appendLine("Respond ONLY with one valid JSON object matching:")
-            appendLine("""{"thought":"short reason","say":"brief reply to user","action":"tap|swipe|scroll|type|press|open_app|wait|remember|ask_confirm|done|fail","args":{}}""")
-            appendLine("Coordinates x,y are normalized integers from 0 to 1000.")
+            appendLine("""{"thought":"short reason","say":"brief reply to user","action":"ACTION_NAME","args":{...}}""")
+            appendLine("Exact args for each action:")
+            appendLine("""- open_app: {"name":"Play Store"}  (ALWAYS include exact app name in args.name)""")
+            appendLine("""- tap: {"x":500,"y":500}  (normalized integer coords 0..1000)""")
+            appendLine("""- swipe: {"x1":500,"y1":800,"x2":500,"y2":200,"duration_ms":350}""")
+            appendLine("""- scroll: {"direction":"down"} or {"direction":"up"}""")
+            appendLine("""- type: {"text":"hello"}""")
+            appendLine("""- press: {"key":"back|home|recents|notifications|quick_settings"}""")
+            appendLine("""- wait: {"ms":800}""")
+            appendLine("""- remember: {"note":"user preference"}""")
+            appendLine("""- ask_confirm: {"reason":"why user confirmation is needed"}""")
+            appendLine("""- done: {"summary":"what was accomplished"}""")
+            appendLine("""- fail: {"reason":"why it could not be completed"}""")
             appendLine("Never ask for or store passwords/OTPs. Use ask_confirm before payments, calls, SMS, uninstalls, or security changes.")
+            appendLine("When the requested app is opened and no further step was asked, reply with done on the next turn.")
             appendLine("Mode=$mode")
             appendLine("Saved memories:\n$memBlock")
         }

@@ -51,6 +51,13 @@ object ActionParser {
         val args = obj.optJSONObject("args") ?: JSONObject()
 
         fun norm(key: String): Float = args.optDouble(key, 500.0).toFloat().coerceIn(0f, 1000f)
+        fun firstText(vararg keys: String): String {
+            for (k in keys) {
+                val v = args.optString(k, "").trim()
+                if (v.isNotEmpty()) return v
+            }
+            return ""
+        }
 
         val (action, rawArg) = when (actionName) {
             "tap" -> AgentAction.Tap(norm("x"), norm("y")) to "${norm("x").toInt()},${norm("y").toInt()}"
@@ -62,19 +69,20 @@ object ActionParser {
                 args.optLong("duration_ms", 350L).coerceIn(100L, 2000L)
             ) to "swipe"
             "scroll" -> {
-                val dir = args.optString("direction", "down").lowercase()
+                val dir = firstText("direction", "dir").ifEmpty { "down" }.lowercase()
                 AgentAction.Scroll(if (dir == "up") "up" else "down") to dir
             }
             "type" -> {
-                val text = args.optString("text", "")
+                val text = firstText("text", "value", "content", "query")
                 AgentAction.TypeText(text) to text
             }
             "press" -> {
-                val key = args.optString("key", "back").lowercase()
+                val key = firstText("key", "button", "name").ifEmpty { "back" }.lowercase()
                 AgentAction.Press(key) to key
             }
             "open_app" -> {
-                val name = args.optString("name", "").trim()
+                val name = firstText("name", "app", "app_name", "package", "package_name", "target", "query", "title")
+                    .ifEmpty { obj.optString("app", "").trim() }
                 AgentAction.OpenApp(name) to name
             }
             "wait" -> {
@@ -82,19 +90,19 @@ object ActionParser {
                 AgentAction.Wait(ms) to "${ms}ms"
             }
             "remember" -> {
-                val note = args.optString("note", "").trim()
+                val note = firstText("note", "text", "memory")
                 AgentAction.Remember(note) to note
             }
             "ask_confirm" -> {
-                val reason = args.optString("reason", thought.ifBlank { "Confirm action?" }).trim()
+                val reason = firstText("reason", "message", "text").ifEmpty { thought.ifBlank { "Confirm action?" } }
                 AgentAction.AskConfirm(reason) to reason
             }
             "done" -> {
-                val summary = args.optString("summary", say.ifBlank { "Completed." }).trim()
+                val summary = firstText("summary", "message", "text").ifEmpty { say.ifBlank { "Completed." } }
                 AgentAction.Done(summary) to summary
             }
             "fail" -> {
-                val reason = args.optString("reason", say.ifBlank { "Could not complete the task." }).trim()
+                val reason = firstText("reason", "message", "text").ifEmpty { say.ifBlank { "Could not complete the task." } }
                 AgentAction.Fail(reason) to reason
             }
             else -> throw IllegalArgumentException("Unknown action: '$actionName'")
