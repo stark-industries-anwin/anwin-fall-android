@@ -28,11 +28,16 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /**
- * Foreground service hosting the draggable Anwin Fall floating pill and
- * a persistent notification with an instant STOP action.
+ * Foreground service hosting the compact draggable Anwin Fall floating pill
+ * (with a direct × close button) and a persistent notification with Stop/Hide.
+ *
+ * Only reacts to status/mode changes (distinctUntilChanged) so high-frequency
+ * mic RMS updates never spam NotificationManager or stall the UI thread.
  */
 class OverlayHudService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -42,6 +47,13 @@ class OverlayHudService : Service() {
     private var statusView: TextView? = null
     private var micBtn: TextView? = null
     private var stopBtn: TextView? = null
+
+    private data class HudSnapshot(
+        val statusText: String,
+        val statusTone: LogLevel,
+        val isListening: Boolean,
+        val isRunning: Boolean,
+    )
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -59,7 +71,10 @@ class OverlayHudService : Service() {
         when (intent?.action) {
             ACTION_STOP_TASK -> AppState.triggerStopTask()
             ACTION_TOGGLE_MIC -> AppState.triggerToggleVoice()
-            ACTION_HIDE -> stopSelf()
+            ACTION_HIDE -> {
+                AppState.triggerDismissOverlay()
+                stopSelf()
+            }
         }
         return START_STICKY
     }
@@ -72,30 +87,33 @@ class OverlayHudService : Service() {
 
     private fun observeState() {
         serviceScope.launch {
-            AppState.state.collect { ui ->
-                val accent = when (ui.statusTone) {
-                    LogLevel.OK -> Color.parseColor("#22C55E")
-                    LogLevel.WARN -> Color.parseColor("#F59E0B")
-                    LogLevel.ERR -> Color.parseColor("#EF4444")
-                    LogLevel.SAY -> Color.parseColor("#38BDF8")
-                    LogLevel.INFO -> Color.parseColor("#94A3B8")
+            AppState.state
+                .map { HudSnapshot(it.statusText, it.statusTone, it.isListening, it.isRunning) }
+                .distinctUntilChanged()
+                .collect { snap ->
+                    val accent = when (snap.statusTone) {
+                        LogLevel.OK -> Color.parseColor("#22C55E")
+                        LogLevel.WARN -> Color.parseColor("#F59E0B")
+                        LogLevel.ERR -> Color.parseColor("#EF4444")
+                        LogLevel.SAY -> Color.parseColor("#38BDF8")
+                        LogLevel.INFO -> Color.parseColor("#94A3B8")
+                    }
+                    dotView?.background = roundedShape(accent, 99f, 0, Color.TRANSPARENT)
+                    statusView?.text = snap.statusText.take(12)
+                    micBtn?.apply {
+                        text = if (snap.isListening) "ON" else "Mic"
+                        background = roundedShape(
+                            if (snap.isListening) Color.parseColor("#22C55E") else Color.parseColor("#172033"),
+                            14f,
+                            0,
+                            Color.TRANSPARENT
+                        )
+                        setTextColor(if (snap.isListening) Color.parseColor("#052E16") else Color.parseColor("#F1F5F9"))
+                    }
+                    stopBtn?.visibility = if (snap.isRunning || snap.isListening) View.VISIBLE else View.GONE
+                    val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                    nm.notify(NOTIF_ID, buildNotification(snap.statusText))
                 }
-                dotView?.background = roundedShape(accent, 99f, 0, Color.TRANSPARENT)
-                statusView?.text = ui.statusText.take(16)
-                micBtn?.apply {
-                    text = if (ui.isListening) "Mic ON" else "Mic"
-                    background = roundedShape(
-                        if (ui.isListening) Color.parseColor("#22C55E") else Color.parseColor("#172033"),
-                        16f,
-                        0,
-                        Color.TRANSPARENT
-                    )
-                    setTextColor(if (ui.isListening) Color.parseColor("#052E16") else Color.parseColor("#F1F5F9"))
-                }
-                stopBtn?.visibility = if (ui.isRunning || ui.isListening) View.VISIBLE else View.GONE
-                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                nm.notify(NOTIF_ID, buildNotification(ui.statusText))
-            }
         }
     }
 
@@ -109,46 +127,63 @@ class OverlayHudService : Service() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(8), dp(10), dp(8))
-            background = roundedShape(Color.parseColor("#E6111827"), dp(22).toFloat(), dp(1), Color.parseColor("#38BDF8"))
+            setPadding(dp(9), dp(5), dp(6), dp(5))
+            background = roundedShape(Color.parseColor("#E6111827"), dp(18).toFloat(), dp(1), Color.parseColor("#38BDF8"))
         }
 
         val dot = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(9), dp(9)).apply { marginEnd = dp(7) }
+            layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(6) }
             background = roundedShape(Color.parseColor("#94A3B8"), 99f, 0, Color.TRANSPARENT)
         }
         val status = TextView(this).apply {
             text = "Idle"
-            textSize = 12f
+            textSize = 11f
             setTextColor(Color.parseColor("#F1F5F9"))
-            setPadding(0, 0, dp(10), 0)
+            setPadding(0, 0, dp(7), 0)
         }
         val mic = TextView(this).apply {
             text = "Mic"
-            textSize = 11f
-            setPadding(dp(10), dp(5), dp(10), dp(5))
+            textSize = 10f
+            setPadding(dp(8), dp(4), dp(8), dp(4))
             setTextColor(Color.parseColor("#F1F5F9"))
-            background = roundedShape(Color.parseColor("#172033"), dp(14).toFloat(), 0, Color.TRANSPARENT)
+            background = roundedShape(Color.parseColor("#172033"), dp(12).toFloat(), 0, Color.TRANSPARENT)
             setOnClickListener { AppState.triggerToggleVoice() }
         }
         val stop = TextView(this).apply {
             text = "Stop"
-            textSize = 11f
-            setPadding(dp(10), dp(5), dp(10), dp(5))
+            textSize = 10f
+            setPadding(dp(8), dp(4), dp(8), dp(4))
             setTextColor(Color.WHITE)
-            background = roundedShape(Color.parseColor("#EF4444"), dp(14).toFloat(), 0, Color.TRANSPARENT)
+            background = roundedShape(Color.parseColor("#EF4444"), dp(12).toFloat(), 0, Color.TRANSPARENT)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { marginStart = dp(6) }
+            ).apply { marginStart = dp(4) }
             visibility = View.GONE
             setOnClickListener { AppState.triggerStopTask() }
+        }
+        val close = TextView(this).apply {
+            text = "✕"
+            textSize = 11f
+            setPadding(dp(7), dp(3), dp(7), dp(3))
+            setTextColor(Color.parseColor("#94A3B8"))
+            background = roundedShape(Color.parseColor("#1E293B"), dp(12).toFloat(), 0, Color.TRANSPARENT)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(5) }
+            contentDescription = "Remove overlay"
+            setOnClickListener {
+                AppState.triggerDismissOverlay()
+                stopSelf()
+            }
         }
 
         root.addView(dot)
         root.addView(status)
         root.addView(mic)
         root.addView(stop)
+        root.addView(close)
 
         val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -165,14 +200,15 @@ class OverlayHudService : Service() {
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP or Gravity.END
-            x = dp(12)
-            y = dp(90)
+            x = dp(10)
+            y = dp(76)
         }
 
         var downX = 0f
         var downY = 0f
         var startX = 0
         var startY = 0
+        var moved = false
         root.setOnTouchListener { _, event ->
             when (event.action) {
                 MotionEvent.ACTION_DOWN -> {
@@ -180,14 +216,24 @@ class OverlayHudService : Service() {
                     downY = event.rawY
                     startX = params.x
                     startY = params.y
+                    moved = false
                     false
                 }
 
                 MotionEvent.ACTION_MOVE -> {
-                    params.x = (startX - (event.rawX - downX)).toInt()
-                    params.y = (startY + (event.rawY - downY)).toInt()
-                    wm.updateViewLayout(root, params)
-                    true
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    if (kotlin.math.abs(dx) > 6f || kotlin.math.abs(dy) > 6f) {
+                        moved = true
+                        params.x = (startX - dx).toInt()
+                        params.y = (startY + dy).toInt()
+                        try {
+                            wm.updateViewLayout(root, params)
+                        } catch (_: Exception) {
+                            // Ignore transient detach during close.
+                        }
+                    }
+                    moved
                 }
 
                 else -> false
@@ -251,14 +297,22 @@ class OverlayHudService : Service() {
             Intent(this, OverlayHudService::class.java).setAction(ACTION_TOGGLE_MIC),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val hideIntent = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, OverlayHudService::class.java).setAction(ACTION_HIDE),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle("Anwin Fall")
             .setContentText(status)
             .setContentIntent(openIntent)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .addAction(0, "Mic", micIntent)
             .addAction(0, "Stop", stopIntent)
+            .addAction(0, "Hide HUD", hideIntent)
             .build()
     }
 

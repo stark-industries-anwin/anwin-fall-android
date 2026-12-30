@@ -67,6 +67,14 @@ class SecureStore(context: Context) {
         get() = prefs.getBoolean(KEY_SPEAK, true)
         set(value) = prefs.edit().putBoolean(KEY_SPEAK, value).apply()
 
+    var useGeminiVoice: Boolean
+        get() = prefs.getBoolean(KEY_USE_GEMINI_VOICE, true)
+        set(value) = prefs.edit().putBoolean(KEY_USE_GEMINI_VOICE, value).apply()
+
+    var geminiVoice: String
+        get() = prefs.getString(KEY_GEMINI_VOICE, DEFAULT_VOICE) ?: DEFAULT_VOICE
+        set(value) = prefs.edit().putString(KEY_GEMINI_VOICE, value.trim().ifEmpty { DEFAULT_VOICE }).apply()
+
     var continuousVoice: Boolean
         get() = prefs.getBoolean(KEY_CONTINUOUS_VOICE, true)
         set(value) = prefs.edit().putBoolean(KEY_CONTINUOUS_VOICE, value).apply()
@@ -145,6 +153,9 @@ class SecureStore(context: Context) {
             "gemini-3.5-flash-lite",
         )
 
+        const val DEFAULT_VOICE = "Kore"
+        val VOICE_PRESETS = listOf("Kore", "Fola", "Puck", "Aoede", "Charon")
+
         const val MODE_DRY_RUN = "dry-run"
         const val MODE_GUIDE = "guide"
         const val MODE_CONTROL = "control"
@@ -154,6 +165,8 @@ class SecureStore(context: Context) {
         private const val KEY_MODEL = "model"
         private const val KEY_MODE = "mode"
         private const val KEY_SPEAK = "speak_replies"
+        private const val KEY_USE_GEMINI_VOICE = "use_gemini_voice"
+        private const val KEY_GEMINI_VOICE = "gemini_voice"
         private const val KEY_CONTINUOUS_VOICE = "continuous_voice"
         private const val KEY_GUARD_SENSITIVE = "guard_sensitive_apps"
         private const val KEY_AUTO_APPROVE = "auto_approve_safe"

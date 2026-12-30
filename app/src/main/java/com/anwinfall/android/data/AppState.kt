@@ -42,6 +42,7 @@ data class UiState(
     val hardwareEncrypted: Boolean = true,
     val accessibilityConnected: Boolean = false,
     val overlayGranted: Boolean = false,
+    val overlayEnabled: Boolean = true,
     val memoryCount: Int = 0,
     val logs: List<LogEntry> = emptyList(),
     val pendingConfirmation: PendingConfirmation? = null,
@@ -57,10 +58,16 @@ object AppState {
 
     private var onToggleVoiceCallback: (() -> Unit)? = null
     private var onStopTaskCallback: (() -> Unit)? = null
+    private var onDismissOverlayCallback: (() -> Unit)? = null
 
-    fun bindCallbacks(onToggleVoice: () -> Unit, onStopTask: () -> Unit) {
+    fun bindCallbacks(
+        onToggleVoice: () -> Unit,
+        onStopTask: () -> Unit,
+        onDismissOverlay: () -> Unit = {},
+    ) {
         onToggleVoiceCallback = onToggleVoice
         onStopTaskCallback = onStopTask
+        onDismissOverlayCallback = onDismissOverlay
     }
 
     fun triggerToggleVoice() {
@@ -69,6 +76,10 @@ object AppState {
 
     fun triggerStopTask() {
         onStopTaskCallback?.invoke()
+    }
+
+    fun triggerDismissOverlay() {
+        onDismissOverlayCallback?.invoke()
     }
 
     fun update(transform: (UiState) -> UiState) {

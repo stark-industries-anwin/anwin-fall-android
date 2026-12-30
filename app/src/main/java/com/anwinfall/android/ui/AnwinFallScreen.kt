@@ -86,6 +86,8 @@ data class ScreenCallbacks(
     val onSetModel: (String) -> Unit,
     val onSetMode: (String) -> Unit,
     val onSetSpeak: (Boolean) -> Unit,
+    val onSetUseGeminiVoice: (Boolean) -> Unit,
+    val onSetGeminiVoice: (String) -> Unit,
     val onSetContinuousVoice: (Boolean) -> Unit,
     val onSetGuardSensitive: (Boolean) -> Unit,
     val onSetAutoApprove: (Boolean) -> Unit,
@@ -115,12 +117,13 @@ fun AnwinFallScreen(
     var keyVisible by remember { mutableStateOf(false) }
     var modelInput by remember { mutableStateOf(store.model) }
     var speakEnabled by remember { mutableStateOf(store.speakReplies) }
+    var useGeminiVoice by remember { mutableStateOf(store.useGeminiVoice) }
+    var geminiVoice by remember { mutableStateOf(store.geminiVoice) }
     var continuousEnabled by remember { mutableStateOf(store.continuousVoice) }
     var guardEnabled by remember { mutableStateOf(store.guardSensitiveApps) }
     var autoApprove by remember { mutableStateOf(store.autoApproveSafe) }
     var sendShots by remember { mutableStateOf(store.sendScreenshots) }
     var autoUpdate by remember { mutableStateOf(store.autoUpdate) }
-    var overlayEnabled by remember { mutableStateOf(store.overlayEnabled) }
     var memories by remember { mutableStateOf(store.getMemories()) }
     var newMemory by remember { mutableStateOf("") }
     var promptedUpdateVersion by remember { mutableStateOf<String?>(null) }
@@ -344,6 +347,16 @@ fun AnwinFallScreen(
                         speakEnabled = it
                         callbacks.onSetSpeak(it)
                     },
+                    useGeminiVoice = useGeminiVoice,
+                    onUseGeminiVoiceChange = {
+                        useGeminiVoice = it
+                        callbacks.onSetUseGeminiVoice(it)
+                    },
+                    geminiVoice = geminiVoice,
+                    onGeminiVoiceChange = {
+                        geminiVoice = it
+                        callbacks.onSetGeminiVoice(it)
+                    },
                     continuous = continuousEnabled,
                     onContinuousChange = {
                         continuousEnabled = it
@@ -354,11 +367,8 @@ fun AnwinFallScreen(
                         sendShots = it
                         callbacks.onSetSendScreenshots(it)
                     },
-                    overlayEnabled = overlayEnabled,
-                    onOverlayChange = {
-                        overlayEnabled = it
-                        callbacks.onSetOverlay(it)
-                    },
+                    overlayEnabled = ui.overlayEnabled,
+                    onOverlayChange = callbacks.onSetOverlay,
                 )
 
                 2 -> SafetyTab(
@@ -614,6 +624,10 @@ private fun VoiceModelsTab(
     onModelChange: (String) -> Unit,
     speak: Boolean,
     onSpeakChange: (Boolean) -> Unit,
+    useGeminiVoice: Boolean,
+    onUseGeminiVoiceChange: (Boolean) -> Unit,
+    geminiVoice: String,
+    onGeminiVoiceChange: (String) -> Unit,
     continuous: Boolean,
     onContinuousChange: (Boolean) -> Unit,
     sendScreenshots: Boolean,
@@ -705,13 +719,40 @@ private fun VoiceModelsTab(
         StudioCard {
             SectionLabel("VOICE & OVERLAY")
             Spacer(Modifier.height(6.dp))
-            ToggleRow("Speak replies aloud (TTS)", speak, onSpeakChange)
+            ToggleRow("Speak replies aloud", speak, onSpeakChange)
+            if (speak) {
+                HorizontalDivider(color = StudioColors.Border)
+                ToggleRow("Natural Gemini voice (3.8 TTS)", useGeminiVoice, onUseGeminiVoiceChange)
+                if (useGeminiVoice) {
+                    Spacer(Modifier.height(4.dp))
+                    Text("Gemini Voice", color = StudioColors.Muted, fontSize = 11.sp)
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        SecureStore.VOICE_PRESETS.take(3).forEach { v ->
+                            PresetChip(v, v == geminiVoice) { onGeminiVoiceChange(v) }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        SecureStore.VOICE_PRESETS.drop(3).forEach { v ->
+                            PresetChip(v, v == geminiVoice) { onGeminiVoiceChange(v) }
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                }
+            }
             HorizontalDivider(color = StudioColors.Border)
             ToggleRow("Continuous toggle listening", continuous, onContinuousChange)
             HorizontalDivider(color = StudioColors.Border)
             ToggleRow("Send guarded screenshots (Android 11+)", sendScreenshots, onSendScreenshotsChange)
             HorizontalDivider(color = StudioColors.Border)
-            ToggleRow("Floating HUD bubble & Stop pill", overlayEnabled, onOverlayChange)
+            ToggleRow("Floating HUD overlay pill (× to hide)", overlayEnabled, onOverlayChange)
         }
     }
 }

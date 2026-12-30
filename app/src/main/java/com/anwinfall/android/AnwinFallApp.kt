@@ -14,6 +14,7 @@ class AnwinFallApp : Application() {
                 activeMode = store.mode,
                 hasApiKey = store.getApiKey().isNotBlank(),
                 hardwareEncrypted = store.isHardwareEncrypted,
+                overlayEnabled = store.overlayEnabled,
                 memoryCount = store.getMemories().size,
             )
         }

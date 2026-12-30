@@ -47,7 +47,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = SecureStore(this)
-        voice = VoiceController(this) { spoken ->
+        voice = VoiceController(this, store) { spoken ->
             runGoal(spoken)
         }
         agent = GeminiAgent(store) { reply ->
@@ -57,6 +57,12 @@ class MainActivity : ComponentActivity() {
         AppState.bindCallbacks(
             onToggleVoice = { toggleVoice() },
             onStopTask = { stopAll() },
+            onDismissOverlay = {
+                store.overlayEnabled = false
+                AppState.update { it.copy(overlayEnabled = false) }
+                OverlayHudService.stop(this)
+                AppState.log("Overlay controller removed (re-enable in Voice & AI).", LogLevel.INFO)
+            },
         )
 
         if (store.overlayEnabled && Settings.canDrawOverlays(this)) {
@@ -102,6 +108,8 @@ class MainActivity : ComponentActivity() {
                             AppState.log("Mode switched to $mode.", LogLevel.INFO)
                         },
                         onSetSpeak = { store.speakReplies = it },
+                        onSetUseGeminiVoice = { store.useGeminiVoice = it },
+                        onSetGeminiVoice = { store.geminiVoice = it },
                         onSetContinuousVoice = { store.continuousVoice = it },
                         onSetGuardSensitive = { store.guardSensitiveApps = it },
                         onSetAutoApprove = { store.autoApproveSafe = it },
@@ -109,6 +117,7 @@ class MainActivity : ComponentActivity() {
                         onSetAutoUpdate = { store.autoUpdate = it },
                         onSetOverlay = { enabled ->
                             store.overlayEnabled = enabled
+                            AppState.update { it.copy(overlayEnabled = enabled) }
                             if (enabled) OverlayHudService.start(this) else OverlayHudService.stop(this)
                         },
                         onOpenAccessibilitySettings = {
@@ -155,6 +164,7 @@ class MainActivity : ComponentActivity() {
             it.copy(
                 accessibilityConnected = AnwinAccessibilityService.active != null,
                 overlayGranted = Settings.canDrawOverlays(this),
+                overlayEnabled = store.overlayEnabled,
                 hasApiKey = store.getApiKey().isNotBlank(),
                 activeModel = store.model,
                 activeMode = store.mode,

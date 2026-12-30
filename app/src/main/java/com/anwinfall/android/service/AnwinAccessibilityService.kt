@@ -65,42 +65,73 @@ class AnwinAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    suspend fun readScreen(withScreenshot: Boolean): ScreenSnapshot {
-        val root = rootInActiveWindow
-        val pkg = root?.packageName?.toString().orEmpty()
-        val guardOn = ::prefs.isInitialized && prefs.guardSensitiveApps
-        if (guardOn && SafetyGuard.isSensitivePackage(pkg)) {
-            return ScreenSnapshot(
+    suspend fun readScreen(withScreenshot: Boolean): ScreenSnapshot =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            val root = rootInActiveWindow
+            val pkg = root?.packageName?.toString().orEmpty()
+            val guardOn = ::prefs.isInitialized && prefs.guardSensitiveApps
+            if (guardOn && SafetyGuard.isSensitivePackage(pkg)) {
+                return@withContext ScreenSnapshot(
+                    foregroundPackage = pkg,
+                    blockedSensitive = true,
+                    uiSummary = "APP=$pkg [HIDDEN by password/banking guard]",
+                    screenshotBase64Jpeg = null,
+                )
+            }
+
+            val dm = resources.displayMetrics
+            val builder = StringBuilder()
+            builder.append("APP=").append(pkg.ifEmpty { "unknown" }).append('\n')
+            builder.append("DISPLAY=").append(dm.widthPixels).append('x').append(dm.heightPixels).append('\n')
+            if (root != null) {
+                val counter = IntArray(1)
+                collectNodes(root, 0, dm.widthPixels.coerceAtLeast(1), dm.heightPixels.coerceAtLeast(1), counter, builder)
+            } else {
+                builder.append("(empty accessibility window)\n")
+            }
+
+            val image = if (withScreenshot && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                grabJpegBase64()
+            } else {
+                null
+            }
+            ScreenSnapshot(
                 foregroundPackage = pkg,
-                blockedSensitive = true,
-                uiSummary = "APP=$pkg [HIDDEN by password/banking guard]",
-                screenshotBase64Jpeg = null,
+                blockedSensitive = false,
+                uiSummary = builder.toString().take(5500),
+                screenshotBase64Jpeg = image,
             )
         }
 
-        val dm = resources.displayMetrics
-        val builder = StringBuilder()
-        builder.append("APP=").append(pkg.ifEmpty { "unknown" }).append('\n')
-        builder.append("DISPLAY=").append(dm.widthPixels).append('x').append(dm.heightPixels).append('\n')
-        if (root != null) {
-            val counter = IntArray(1)
-            collectNodes(root, 0, dm.widthPixels.coerceAtLeast(1), dm.heightPixels.coerceAtLeast(1), counter, builder)
-        } else {
-            builder.append("(empty accessibility window)\n")
+    fun listInstalledAppLabels(limit: Int = 45): List<String> {
+        val now = System.currentTimeMillis()
+        if (cachedApps.isNotEmpty() && now - cachedAppsAtMs < 60_000L) {
+            return cachedApps.take(limit)
         }
-
-        val image = if (withScreenshot && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            grabJpegBase64()
-        } else {
-            null
+        return try {
+            val pm = packageManager
+            val probe = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val entries = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(probe, PackageManager.ResolveInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(probe, 0)
+            }
+            val names = entries
+                .map { it.loadLabel(pm).toString().trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .sorted()
+            cachedApps = names
+            cachedAppsAtMs = now
+            names.take(limit)
+        } catch (_: Exception) {
+            emptyList()
         }
-        return ScreenSnapshot(
-            foregroundPackage = pkg,
-            blockedSensitive = false,
-            uiSummary = builder.toString().take(8000),
-            screenshotBase64Jpeg = image,
-        )
     }
+
+    private var cachedApps: List<String> = emptyList()
+    private var cachedAppsAtMs: Long = 0L
 
     private fun collectNodes(
         node: AccessibilityNodeInfo?,
@@ -110,7 +141,7 @@ class AnwinAccessibilityService : AccessibilityService() {
         seen: IntArray,
         out: StringBuilder,
     ) {
-        if (node == null || depth > 14 || seen[0] >= 120) return
+        if (node == null || depth > 10 || seen[0] >= 70) return
         val secret = node.isPassword
         val label = if (secret) "[HIDDEN]" else node.text?.toString()?.trim().orEmpty()
         val desc = if (secret) "" else node.contentDescription?.toString()?.trim().orEmpty()
@@ -131,7 +162,7 @@ class AnwinAccessibilityService : AccessibilityService() {
             out.append('\n')
         }
         for (idx in 0 until node.childCount) {
-            if (seen[0] >= 120) return
+            if (seen[0] >= 70) return
             collectNodes(node.getChild(idx), depth + 1, screenW, screenH, seen, out)
         }
     }
@@ -170,8 +201,8 @@ class AnwinAccessibilityService : AccessibilityService() {
 
     private fun encodeBitmap(raw: Bitmap): String {
         val longest = maxOf(raw.width, raw.height)
-        val scaled = if (longest > 1024) {
-            val scale = 1024f / longest
+        val scaled = if (longest > 768) {
+            val scale = 768f / longest
             Bitmap.createScaledBitmap(
                 raw,
                 (raw.width * scale).toInt().coerceAtLeast(1),
@@ -182,7 +213,7 @@ class AnwinAccessibilityService : AccessibilityService() {
             raw
         }
         val stream = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 72, stream)
+        scaled.compress(Bitmap.CompressFormat.JPEG, 60, stream)
         if (scaled !== raw) scaled.recycle()
         raw.recycle()
         return Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP)

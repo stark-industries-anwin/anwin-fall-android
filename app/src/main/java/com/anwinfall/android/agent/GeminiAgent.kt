@@ -77,8 +77,14 @@ class GeminiAgent(
             for (turn in 1..maxTurns) {
                 currentCoroutineContext().ensureActive()
                 val svc = AnwinAccessibilityService.active
+                val lowerGoal = cleanGoal.lowercase()
+                val fastLaunchOrChat = turn == 1 && (
+                    lowerGoal.startsWith("open ") ||
+                        lowerGoal.startsWith("launch ") ||
+                        lowerGoal in setOf("hi", "hello", "hey", "hi anwin", "who are you", "how are you")
+                    )
                 val snap = if (svc != null) {
-                    svc.readScreen(withScreenshot = store.sendScreenshots)
+                    svc.readScreen(withScreenshot = store.sendScreenshots && !fastLaunchOrChat)
                 } else {
                     ScreenSnapshot(
                         foregroundPackage = "unknown",
@@ -87,8 +93,9 @@ class GeminiAgent(
                         screenshotBase64Jpeg = null,
                     )
                 }
+                val installedApps = svc?.listInstalledAppLabels(45).orEmpty()
 
-                val rawReply = callGemini(apiKey, model, cleanGoal, mode, snap, history)
+                val rawReply = callGemini(apiKey, model, cleanGoal, mode, snap, installedApps, history)
                 val step = try {
                     ActionParser.parse(rawReply)
                 } catch (_: Exception) {
@@ -188,7 +195,7 @@ class GeminiAgent(
                 val outcome = if (ok) "ok" else "failed"
                 AppState.log("Action ${step.rawActionName} (${step.rawTextArg}) -> $outcome", if (ok) LogLevel.OK else LogLevel.WARN)
                 history.add("Turn $turn: ${step.rawActionName}(${step.rawTextArg}) -> $outcome")
-                delay(700L)
+                delay(320L)
             }
             AppState.log("Reached max turns ($maxTurns).", LogLevel.WARN)
             AppState.setStatus("Max turns", LogLevel.WARN)
@@ -250,36 +257,42 @@ class GeminiAgent(
         goal: String,
         mode: String,
         snap: ScreenSnapshot,
+        installedApps: List<String>,
         history: List<String>,
     ): String = withContext(Dispatchers.IO) {
         val memories = store.getMemories()
         val memBlock = if (memories.isEmpty()) "(none)" else memories.joinToString("\n") { "- $it" }
         val histBlock = if (history.isEmpty()) "(first turn)" else history.takeLast(8).joinToString("\n")
+        val appsBlock = if (installedApps.isEmpty()) "(unavailable)" else installedApps.joinToString(", ")
 
         val sysPrompt = buildString {
-            appendLine("You are Anwin Fall, a careful Android voice and screen assistant.")
+            appendLine("You are Anwin Fall, a fast, warm, natural Android voice & screen assistant (powered by Gemini).")
             appendLine("Respond ONLY with one valid JSON object matching:")
-            appendLine("""{"thought":"short reason","say":"brief reply to user","action":"ACTION_NAME","args":{...}}""")
+            appendLine("""{"thought":"short reason","say":"natural spoken reply","action":"ACTION_NAME","args":{...}}""")
             appendLine("Exact args for each action:")
-            appendLine("""- open_app: {"name":"Play Store"}  (ALWAYS include exact app name in args.name)""")
+            appendLine("""- open_app: {"name":"Play Store"}  (pick the closest match from INSTALLED_APPS)""")
             appendLine("""- tap: {"x":500,"y":500}  (normalized integer coords 0..1000)""")
             appendLine("""- swipe: {"x1":500,"y1":800,"x2":500,"y2":200,"duration_ms":350}""")
             appendLine("""- scroll: {"direction":"down"} or {"direction":"up"}""")
             appendLine("""- type: {"text":"hello"}""")
             appendLine("""- press: {"key":"back|home|recents|notifications|quick_settings"}""")
-            appendLine("""- wait: {"ms":800}""")
+            appendLine("""- wait: {"ms":600}""")
             appendLine("""- remember: {"note":"user preference"}""")
             appendLine("""- ask_confirm: {"reason":"why user confirmation is needed"}""")
-            appendLine("""- done: {"summary":"what was accomplished"}""")
+            appendLine("""- done: {"summary":"brief result"}""")
             appendLine("""- fail: {"reason":"why it could not be completed"}""")
-            appendLine("Never ask for or store passwords/OTPs. Use ask_confirm before payments, calls, SMS, uninstalls, or security changes.")
-            appendLine("When the requested app is opened and no further step was asked, reply with done on the next turn.")
+            appendLine("Conversation rules:")
+            appendLine("- For greetings, questions, advice, or 'what is on my screen', answer warmly and naturally in 'say' (1-2 sentences) and set action='done'.")
+            appendLine("- Never sound robotic. Speak directly to the user in 'say'.")
+            appendLine("- When the requested app is opened and no further step was asked, reply with action='done' on the next turn.")
+            appendLine("- Never ask for or store passwords/OTPs. Use ask_confirm before payments, calls, SMS, uninstalls, or security changes.")
             appendLine("Mode=$mode")
             appendLine("Saved memories:\n$memBlock")
         }
 
         val userText = buildString {
             appendLine("USER GOAL: $goal")
+            appendLine("INSTALLED_APPS: $appsBlock")
             appendLine("PREVIOUS STEPS:\n$histBlock")
             appendLine("CURRENT SCREEN:\n${snap.uiSummary}")
         }
@@ -302,7 +315,8 @@ class GeminiAgent(
             .put(
                 "generationConfig",
                 JSONObject()
-                    .put("temperature", 0.2)
+                    .put("temperature", 0.3)
+                    .put("maxOutputTokens", 256)
                     .put("responseMimeType", "application/json")
             )
 
