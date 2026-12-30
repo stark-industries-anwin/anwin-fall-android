@@ -5,9 +5,12 @@ import com.anwinfall.android.data.AppState
 import com.anwinfall.android.security.SecureStore
 
 class AnwinFallApp : Application() {
+    lateinit var store: SecureStore
+        private set
+
     override fun onCreate() {
         super.onCreate()
-        val store = SecureStore(this)
+        store = SecureStore(this)
         AppState.update {
             it.copy(
                 activeModel = store.model,

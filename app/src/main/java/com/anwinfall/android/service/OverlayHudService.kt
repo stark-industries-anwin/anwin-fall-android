@@ -24,6 +24,7 @@ import com.anwinfall.android.MainActivity
 import com.anwinfall.android.R
 import com.anwinfall.android.data.AppState
 import com.anwinfall.android.data.LogLevel
+import com.anwinfall.android.security.SecureStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -48,6 +49,9 @@ class OverlayHudService : Service() {
     private var micBtn: TextView? = null
     private var stopBtn: TextView? = null
 
+    @Volatile
+    private var isStopping = false
+
     private data class HudSnapshot(
         val statusText: String,
         val statusTone: LogLevel,
@@ -61,6 +65,12 @@ class OverlayHudService : Service() {
         super.onCreate()
         ensureChannel()
         startForeground(NOTIF_ID, buildNotification("Ready"))
+        if (!SecureStore(this).overlayEnabled) {
+            isStopping = true
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
+        }
         if (Settings.canDrawOverlays(this)) {
             attachFloatingPill()
         }
@@ -72,14 +82,34 @@ class OverlayHudService : Service() {
             ACTION_STOP_TASK -> AppState.triggerStopTask()
             ACTION_TOGGLE_MIC -> AppState.triggerToggleVoice()
             ACTION_HIDE -> {
-                AppState.triggerDismissOverlay()
-                stopSelf()
+                hideAndStop(notifyDismiss = true)
+                return START_NOT_STICKY
+            }
+            else -> {
+                if (!SecureStore(this).overlayEnabled) {
+                    hideAndStop(notifyDismiss = false)
+                    return START_NOT_STICKY
+                }
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    private fun hideAndStop(notifyDismiss: Boolean) {
+        if (isStopping) return
+        isStopping = true
+        hudView?.visibility = View.GONE
+        detachFloatingPill()
+        serviceScope.cancel()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        if (notifyDismiss) {
+            AppState.triggerDismissOverlay()
+        }
+        stopSelf()
     }
 
     override fun onDestroy() {
+        isStopping = true
         serviceScope.cancel()
         detachFloatingPill()
         super.onDestroy()
@@ -91,6 +121,7 @@ class OverlayHudService : Service() {
                 .map { HudSnapshot(it.statusText, it.statusTone, it.isListening, it.isRunning) }
                 .distinctUntilChanged()
                 .collect { snap ->
+                    if (isStopping) return@collect
                     val accent = when (snap.statusTone) {
                         LogLevel.OK -> Color.parseColor("#22C55E")
                         LogLevel.WARN -> Color.parseColor("#F59E0B")
@@ -118,6 +149,7 @@ class OverlayHudService : Service() {
     }
 
     private fun attachFloatingPill() {
+        if (hudView != null) return
         val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         windowManager = wm
 
@@ -165,18 +197,15 @@ class OverlayHudService : Service() {
         val close = TextView(this).apply {
             text = "✕"
             textSize = 11f
-            setPadding(dp(7), dp(3), dp(7), dp(3))
-            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setTextColor(Color.parseColor("#E2E8F0"))
             background = roundedShape(Color.parseColor("#1E293B"), dp(12).toFloat(), 0, Color.TRANSPARENT)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { marginStart = dp(5) }
             contentDescription = "Remove overlay"
-            setOnClickListener {
-                AppState.triggerDismissOverlay()
-                stopSelf()
-            }
+            setOnClickListener { hideAndStop(notifyDismiss = true) }
         }
 
         root.addView(dot)
@@ -199,9 +228,9 @@ class OverlayHudService : Service() {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT,
         ).apply {
-            gravity = Gravity.TOP or Gravity.END
-            x = dp(10)
-            y = dp(76)
+            gravity = Gravity.BOTTOM or Gravity.END
+            x = dp(12)
+            y = dp(104)
         }
 
         var downX = 0f
@@ -226,7 +255,7 @@ class OverlayHudService : Service() {
                     if (kotlin.math.abs(dx) > 6f || kotlin.math.abs(dy) > 6f) {
                         moved = true
                         params.x = (startX - dx).toInt()
-                        params.y = (startY + dy).toInt()
+                        params.y = (startY - dy).toInt()
                         try {
                             wm.updateViewLayout(root, params)
                         } catch (_: Exception) {
@@ -255,9 +284,13 @@ class OverlayHudService : Service() {
     private fun detachFloatingPill() {
         val view = hudView ?: return
         try {
-            windowManager?.removeView(view)
+            windowManager?.removeViewImmediate(view)
         } catch (_: Exception) {
-            // View may already be detached.
+            try {
+                windowManager?.removeView(view)
+            } catch (_: Exception) {
+                // View may already be detached.
+            }
         }
         hudView = null
     }

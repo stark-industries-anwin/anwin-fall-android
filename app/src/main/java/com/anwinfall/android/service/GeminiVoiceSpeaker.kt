@@ -4,6 +4,9 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.util.Base64
+import com.anwinfall.android.data.AppState
+import com.anwinfall.android.data.LogLevel
+import com.anwinfall.android.security.SafetyGuard
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -23,7 +26,7 @@ import java.util.concurrent.TimeUnit
 class GeminiVoiceSpeaker(private val context: Context) {
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
         .build()
 
     @Volatile
@@ -95,8 +98,12 @@ class GeminiVoiceSpeaker(private val context: Context) {
             }
             activePlayer = player
             true
-        } catch (_: Exception) {
+        } catch (exc: Exception) {
             stop()
+            AppState.log(
+                "Gemini voice playback failed, using device voice: ${SafetyGuard.redactSecrets(exc.message ?: exc.javaClass.simpleName, key)}",
+                LogLevel.WARN
+            )
             false
         }
     }
@@ -145,40 +152,75 @@ class GeminiVoiceSpeaker(private val context: Context) {
 
         return try {
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
                 val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    AppState.log(
+                        "Gemini voice HTTP ${resp.code} (falling back to device voice): ${SafetyGuard.redactSecrets(body.take(140), apiKey)}",
+                        LogLevel.WARN
+                    )
+                    return null
+                }
                 val root = JSONObject(body)
-                val b64 = extractAudioBase64(root) ?: return null
+                val b64 = extractAudioBase64(root)
+                if (b64 == null) {
+                    AppState.log("Gemini voice returned no audio block (falling back to device voice).", LogLevel.WARN)
+                    return null
+                }
                 Base64.decode(b64, Base64.DEFAULT)
             }
-        } catch (_: Exception) {
+        } catch (exc: Exception) {
+            AppState.log(
+                "Gemini voice unavailable (falling back): ${SafetyGuard.redactSecrets(exc.message ?: exc.javaClass.simpleName, apiKey)}",
+                LogLevel.WARN
+            )
             null
         }
-    }
-
-    private fun extractAudioBase64(root: JSONObject): String? {
-        root.optJSONObject("output_audio")?.optString("data")?.takeIf { it.isNotBlank() }?.let { return it }
-        val outputs = root.optJSONArray("outputs")
-        if (outputs != null) {
-            for (i in 0 until outputs.length()) {
-                val item = outputs.optJSONObject(i) ?: continue
-                if (item.optString("type") == "audio") {
-                    item.optString("data").takeIf { it.isNotBlank() }?.let { return it }
-                }
-                val content = item.optJSONArray("content") ?: continue
-                for (j in 0 until content.length()) {
-                    val part = content.optJSONObject(j) ?: continue
-                    if (part.optString("type") == "audio") {
-                        part.optString("data").takeIf { it.isNotBlank() }?.let { return it }
-                    }
-                }
-            }
-        }
-        return null
     }
 
     companion object {
         private const val TTS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
         private const val TTS_MODEL = "gemini-3.8-flash-lite-tts"
+
+        /**
+         * Extract base64-encoded WAV audio from a Gemini Interactions REST response.
+         * Raw REST responses place audio in `steps[].content[].data` (step type `model_output`,
+         * content type `audio`); fall back to `output_audio.data` and `outputs[]` for compatibility.
+         */
+        internal fun extractAudioBase64(root: JSONObject): String? {
+            val steps = root.optJSONArray("steps")
+            if (steps != null) {
+                var lastAudio: String? = null
+                for (i in 0 until steps.length()) {
+                    val step = steps.optJSONObject(i) ?: continue
+                    if (step.optString("type") != "model_output") continue
+                    val content = step.optJSONArray("content") ?: continue
+                    for (j in 0 until content.length()) {
+                        val part = content.optJSONObject(j) ?: continue
+                        if (part.optString("type") == "audio") {
+                            part.optString("data").takeIf { it.isNotBlank() }?.let { lastAudio = it }
+                        }
+                    }
+                }
+                if (lastAudio != null) return lastAudio
+            }
+            root.optJSONObject("output_audio")?.optString("data")?.takeIf { it.isNotBlank() }?.let { return it }
+            val outputs = root.optJSONArray("outputs")
+            if (outputs != null) {
+                for (i in 0 until outputs.length()) {
+                    val item = outputs.optJSONObject(i) ?: continue
+                    if (item.optString("type") == "audio") {
+                        item.optString("data").takeIf { it.isNotBlank() }?.let { return it }
+                    }
+                    val content = item.optJSONArray("content") ?: continue
+                    for (j in 0 until content.length()) {
+                        val part = content.optJSONObject(j) ?: continue
+                        if (part.optString("type") == "audio") {
+                            part.optString("data").takeIf { it.isNotBlank() }?.let { return it }
+                        }
+                    }
+                }
+            }
+            return null
+        }
     }
 }

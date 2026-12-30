@@ -8,10 +8,12 @@ import kotlinx.coroutines.flow.update
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 
 enum class LogLevel { INFO, OK, WARN, ERR, SAY }
 
 data class LogEntry(
+    val id: Long,
     val timestamp: String,
     val message: String,
     val level: LogLevel,
@@ -90,8 +92,11 @@ object AppState {
         _state.update { it.copy(statusText = text, statusTone = tone) }
     }
 
+    private val nextLogId = AtomicLong(1L)
+
     fun log(message: String, level: LogLevel = LogLevel.INFO) {
         val entry = LogEntry(
+            id = nextLogId.getAndIncrement(),
             timestamp = timeFmt.format(Date()),
             message = message,
             level = level

@@ -2,8 +2,11 @@ package com.anwinfall.android
 
 import com.anwinfall.android.agent.ActionParser
 import com.anwinfall.android.agent.AgentAction
+import com.anwinfall.android.agent.GeminiAgent
 import com.anwinfall.android.security.SafetyGuard
+import com.anwinfall.android.service.GeminiVoiceSpeaker
 import com.anwinfall.android.update.GitHubAutoUpdater
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -61,6 +64,59 @@ class AnwinFallUnitTest {
 
         val s3 = ActionParser.parse("""{"thought":"open","say":"ok","action":"open_app","args":{"app_name":"YouTube"}}""")
         assertEquals("YouTube", (s3.action as AgentAction.OpenApp).name)
+    }
+
+    @Test
+    fun geminiConfigHandlesGemini3AndLegacyModels() {
+        val g3 = GeminiAgent.buildGenerationConfig("gemini-3.8-flash")
+        assertFalse(g3.has("temperature"))
+        assertEquals(1024, g3.getInt("maxOutputTokens"))
+        assertEquals("low", g3.getJSONObject("thinkingConfig").getString("thinkingLevel"))
+
+        val g25 = GeminiAgent.buildGenerationConfig("gemini-2.5-flash")
+        assertTrue(g25.has("temperature"))
+        assertFalse(g25.has("thinkingConfig"))
+        assertEquals(1024, g25.getInt("maxOutputTokens"))
+    }
+
+    @Test
+    fun geminiExtractSkipsThoughtParts() {
+        val json = JSONObject(
+            """
+            {
+              "candidates": [{
+                "finishReason": "STOP",
+                "content": {
+                  "parts": [
+                    {"thought": true, "text": "thinking..."},
+                    {"text": "{\"thought\":\"ok\",\"say\":\"Hi!\",\"action\":\"done\",\"args\":{\"summary\":\"hi\"}}"}
+                  ]
+                }
+              }]
+            }
+            """.trimIndent()
+        )
+        val extracted = GeminiAgent.extractCandidateText(json)
+        assertTrue(extracted.startsWith("{"))
+        assertFalse(extracted.contains("thinking..."))
+    }
+
+    @Test
+    fun geminiTtsExtractsAudioFromStepsRestFormat() {
+        val rest = JSONObject(
+            """
+            {
+              "steps": [
+                {"type": "user_input", "content": [{"type": "text", "text": "hello"}]},
+                {"type": "model_output", "content": [{"type": "audio", "data": "UklGRgAA"}]}
+              ]
+            }
+            """.trimIndent()
+        )
+        assertEquals("UklGRgAA", GeminiVoiceSpeaker.extractAudioBase64(rest))
+
+        val legacy = JSONObject("""{"output_audio":{"data":"QUJDRA=="}}""")
+        assertEquals("QUJDRA==", GeminiVoiceSpeaker.extractAudioBase64(legacy))
     }
 
     @Test

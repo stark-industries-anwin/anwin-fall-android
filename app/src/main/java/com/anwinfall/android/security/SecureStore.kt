@@ -72,7 +72,10 @@ class SecureStore(context: Context) {
         set(value) = prefs.edit().putBoolean(KEY_USE_GEMINI_VOICE, value).apply()
 
     var geminiVoice: String
-        get() = prefs.getString(KEY_GEMINI_VOICE, DEFAULT_VOICE) ?: DEFAULT_VOICE
+        get() {
+            val v = prefs.getString(KEY_GEMINI_VOICE, DEFAULT_VOICE) ?: DEFAULT_VOICE
+            return if (v.equals("Fola", ignoreCase = true) || v.isBlank()) DEFAULT_VOICE else v
+        }
         set(value) = prefs.edit().putString(KEY_GEMINI_VOICE, value.trim().ifEmpty { DEFAULT_VOICE }).apply()
 
     var continuousVoice: Boolean
@@ -154,7 +157,7 @@ class SecureStore(context: Context) {
         )
 
         const val DEFAULT_VOICE = "Kore"
-        val VOICE_PRESETS = listOf("Kore", "Fola", "Puck", "Aoede", "Charon")
+        val VOICE_PRESETS = listOf("Kore", "Sulafat", "Puck", "Aoede", "Charon")
 
         const val MODE_DRY_RUN = "dry-run"
         const val MODE_GUIDE = "guide"

@@ -59,7 +59,8 @@ class GeminiAgent(
 
         val apiKey = store.getApiKey().trim()
         if (apiKey.isEmpty()) {
-            AppState.log("Missing Gemini API key. Add it in the Voice & Models tab.", LogLevel.WARN)
+            AppState.update { it.copy(hasApiKey = false) }
+            AppState.log("Missing Gemini API key. Add it in the Voice & AI tab.", LogLevel.WARN)
             AppState.setStatus("Key needed", LogLevel.WARN)
             return
         }
@@ -312,15 +313,9 @@ class GeminiAgent(
         val payload = JSONObject()
             .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sysPrompt))))
             .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
-            .put(
-                "generationConfig",
-                JSONObject()
-                    .put("temperature", 0.3)
-                    .put("maxOutputTokens", 256)
-                    .put("responseMimeType", "application/json")
-            )
+            .put("generationConfig", buildGenerationConfig(safeModelName(model)))
 
-        val safeModel = model.replace(Regex("[^A-Za-z0-9._\\-]"), "")
+        val safeModel = safeModelName(model)
         val url = "https://generativelanguage.googleapis.com/v1beta/models/$safeModel:generateContent"
         val req = Request.Builder()
             .url(url)
@@ -334,11 +329,65 @@ class GeminiAgent(
             if (!resp.isSuccessful) {
                 throw IllegalStateException("Gemini API HTTP ${resp.code}: ${SafetyGuard.redactSecrets(body.take(220), apiKey)}")
             }
-            val root = JSONObject(body)
-            val candidates = root.optJSONArray("candidates") ?: throw IllegalStateException("No candidates in Gemini response.")
-            val content = candidates.optJSONObject(0)?.optJSONObject("content")
-            val text = content?.optJSONArray("parts")?.optJSONObject(0)?.optString("text", "")
-            text?.takeIf { it.isNotBlank() } ?: throw IllegalStateException("Empty Gemini response.")
+            extractCandidateText(JSONObject(body))
+        }
+    }
+
+    companion object {
+        internal fun safeModelName(model: String): String =
+            model.replace(Regex("[^A-Za-z0-9._\\-]"), "")
+
+        /**
+         * Build a generationConfig compatible with both Gemini 2.x and Gemini 3+/4+ models.
+         * Gemini 3.8 Flash defaults to medium thinking and rejects/deprecates temperature, so
+         * we omit temperature and set thinkingLevel=low with generous maxOutputTokens to keep
+         * voice/screen turns fast and prevent truncated JSON.
+         */
+        internal fun buildGenerationConfig(model: String): JSONObject {
+            val lower = model.lowercase()
+            val isGemini3OrNewer = lower.startsWith("gemini-3") || lower.startsWith("gemini-4")
+            return JSONObject().apply {
+                put("maxOutputTokens", 1024)
+                put("responseMimeType", "application/json")
+                if (isGemini3OrNewer) {
+                    put("thinkingConfig", JSONObject().put("thinkingLevel", "low"))
+                } else {
+                    put("temperature", 0.3)
+                }
+            }
+        }
+
+        /**
+         * Extract non-thought text from candidates[0].content.parts, skipping internal
+         * reasoning parts (`"thought": true`) emitted by thinking models.
+         */
+        internal fun extractCandidateText(root: JSONObject): String {
+            val candidates = root.optJSONArray("candidates")
+                ?: throw IllegalStateException("No candidates in Gemini response.")
+            val first = candidates.optJSONObject(0)
+                ?: throw IllegalStateException("Empty candidates in Gemini response.")
+            val finishReason = first.optString("finishReason", "")
+            val parts = first.optJSONObject("content")?.optJSONArray("parts")
+            val combined = buildString {
+                if (parts != null) {
+                    for (i in 0 until parts.length()) {
+                        val part = parts.optJSONObject(i) ?: continue
+                        if (part.optBoolean("thought", false)) continue
+                        val text = part.optString("text", "")
+                        if (text.isNotBlank()) {
+                            append(text)
+                        }
+                    }
+                }
+            }.trim()
+            if (combined.isNotEmpty()) return combined
+            if (finishReason == "MAX_TOKENS") {
+                throw IllegalStateException("Gemini ran out of tokens before replying (MAX_TOKENS).")
+            }
+            if (finishReason.isNotBlank() && finishReason != "STOP") {
+                throw IllegalStateException("Gemini returned no text (finishReason=$finishReason).")
+            }
+            throw IllegalStateException("Empty Gemini response.")
         }
     }
 }

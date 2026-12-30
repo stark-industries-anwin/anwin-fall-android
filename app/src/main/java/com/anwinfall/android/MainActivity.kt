@@ -46,7 +46,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        store = SecureStore(this)
+        store = (application as AnwinFallApp).store
         voice = VoiceController(this, store) { spoken ->
             runGoal(spoken)
         }
@@ -67,6 +67,8 @@ class MainActivity : ComponentActivity() {
 
         if (store.overlayEnabled && Settings.canDrawOverlays(this)) {
             OverlayHudService.start(this)
+        } else {
+            OverlayHudService.stop(this)
         }
 
         if (store.autoUpdate) {
@@ -170,6 +172,9 @@ class MainActivity : ComponentActivity() {
                 activeMode = store.mode,
                 memoryCount = store.getMemories().size,
             )
+        }
+        if (!store.overlayEnabled) {
+            OverlayHudService.stop(this)
         }
         val queued = pendingInstallAfterPerm
         if (queued != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {
