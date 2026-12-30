@@ -123,6 +123,40 @@ fun AnwinFallScreen(
     var overlayEnabled by remember { mutableStateOf(store.overlayEnabled) }
     var memories by remember { mutableStateOf(store.getMemories()) }
     var newMemory by remember { mutableStateOf("") }
+    var promptedUpdateVersion by remember { mutableStateOf<String?>(null) }
+
+    // One-time popup prompt when a new verified update finishes downloading.
+    ui.stagedUpdate?.let { upd ->
+        if (promptedUpdateVersion != upd.version) {
+            AlertDialog(
+                onDismissRequest = { promptedUpdateVersion = upd.version },
+                containerColor = StudioColors.Card,
+                title = { Text("Update Ready (${upd.version})", color = StudioColors.Text, fontWeight = FontWeight.Bold) },
+                text = {
+                    Text(
+                        "A new verified version of Anwin Fall was downloaded from GitHub.\n\n" +
+                            "Your settings, API key, and memories will be preserved.\n" +
+                            "Install now?",
+                        color = StudioColors.Muted,
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            promptedUpdateVersion = upd.version
+                            callbacks.onInstallUpdate(upd)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = StudioColors.Accent),
+                    ) { Text("Install Now") }
+                },
+                dismissButton = {
+                    OutlinedButton(onClick = { promptedUpdateVersion = upd.version }) {
+                        Text("Later", color = StudioColors.Text)
+                    }
+                },
+            )
+        }
+    }
 
     // Confirmation dialog for sensitive/unapproved actions.
     ui.pendingConfirmation?.let { req ->
@@ -364,6 +398,7 @@ fun AnwinFallScreen(
                     onOpenOverlay = callbacks.onOpenOverlaySettings,
                     onRequestMic = callbacks.onRequestMicPermission,
                     onCheckUpdates = callbacks.onCheckUpdates,
+                    onInstallUpdate = callbacks.onInstallUpdate,
                 )
             }
         }
@@ -700,6 +735,7 @@ private fun SafetyTab(
     onOpenOverlay: () -> Unit,
     onRequestMic: () -> Unit,
     onCheckUpdates: () -> Unit,
+    onInstallUpdate: (StagedUpdate) -> Unit,
 ) {
     Column(
         modifier = Modifier
@@ -760,10 +796,24 @@ private fun SafetyTab(
                         color = StudioColors.Text,
                         fontSize = 12.sp,
                     )
-                    Text(ui.updateStatus, color = StudioColors.Muted, fontSize = 11.sp)
+                    Text(
+                        ui.updateStatus,
+                        color = if (ui.stagedUpdate != null) StudioColors.Cyan else StudioColors.Muted,
+                        fontSize = 11.sp,
+                    )
                 }
-                OutlinedButton(onClick = onCheckUpdates) {
-                    Text("Check Now", color = StudioColors.Cyan, fontSize = 12.sp)
+                val ready = ui.stagedUpdate
+                if (ready != null) {
+                    Button(
+                        onClick = { onInstallUpdate(ready) },
+                        colors = ButtonDefaults.buttonColors(containerColor = StudioColors.Accent),
+                    ) {
+                        Text("Install Update", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    OutlinedButton(onClick = onCheckUpdates) {
+                        Text("Check Now", color = StudioColors.Cyan, fontSize = 12.sp)
+                    }
                 }
             }
         }

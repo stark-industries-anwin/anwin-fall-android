@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -32,6 +33,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var store: SecureStore
     private lateinit var voice: VoiceController
     private lateinit var agent: GeminiAgent
+    private var pendingInstallAfterPerm: StagedUpdate? = null
 
     private val permLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -159,6 +161,11 @@ class MainActivity : ComponentActivity() {
                 memoryCount = store.getMemories().size,
             )
         }
+        val queued = pendingInstallAfterPerm
+        if (queued != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && packageManager.canRequestPackageInstalls()) {
+            pendingInstallAfterPerm = null
+            installUpdate(queued)
+        }
     }
 
     override fun onDestroy() {
@@ -234,9 +241,19 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun installUpdate(update: StagedUpdate) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            pendingInstallAfterPerm = update
+            Toast.makeText(
+                this,
+                "Allow 'Install from this source', then press Back to install.",
+                Toast.LENGTH_LONG
+            ).show()
+            AppState.log("Enable 'Install from this source' for Anwin Fall, then press Back.", LogLevel.WARN)
+        }
         try {
             GitHubAutoUpdater.launchInstaller(this, update)
         } catch (exc: Exception) {
+            Toast.makeText(this, "Install failed: ${exc.message}", Toast.LENGTH_LONG).show()
             AppState.log("Could not launch installer: ${exc.message}", LogLevel.ERR)
         }
     }
