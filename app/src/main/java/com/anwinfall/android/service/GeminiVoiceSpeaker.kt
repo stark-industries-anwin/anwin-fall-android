@@ -174,7 +174,8 @@ class GeminiVoiceSpeaker(private val context: Context) {
                 .build()
 
             try {
-                client.newCall(req).execute().use { resp ->
+                var retryNextModel = false
+                val audioBytes = client.newCall(req).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
                         val cleanErr = formatTtsError(resp.code, body, apiKey)
@@ -191,20 +192,23 @@ class GeminiVoiceSpeaker(private val context: Context) {
                                 },
                                 LogLevel.WARN
                             )
-                            continue
+                            retryNextModel = true
+                            return@use null
                         }
                         AppState.log("Gemini voice error (using device voice): $cleanErr", LogLevel.WARN)
-                        return null
+                        return@use null
                     }
                     val root = JSONObject(body)
                     val b64 = extractAudioBase64(root)
                     if (b64 == null) {
                         AppState.log("Gemini voice returned no audio block (using device voice).", LogLevel.WARN)
-                        return null
+                        return@use null
                     }
                     modelCooldownUntilMs.remove(model)
-                    return Base64.decode(b64, Base64.DEFAULT)
+                    Base64.decode(b64, Base64.DEFAULT)
                 }
+                if (audioBytes != null) return audioBytes
+                if (!retryNextModel) return null
             } catch (exc: Exception) {
                 AppState.log(
                     "Gemini voice unavailable (using device voice): ${SafetyGuard.redactSecrets(exc.message ?: exc.javaClass.simpleName, apiKey)}",
