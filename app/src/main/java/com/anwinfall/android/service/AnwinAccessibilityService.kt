@@ -103,7 +103,7 @@ class AnwinAccessibilityService : AccessibilityService() {
             )
         }
 
-    fun listInstalledAppLabels(limit: Int = 45): List<String> {
+    fun listInstalledAppLabels(limit: Int = 200): List<String> {
         val now = System.currentTimeMillis()
         if (cachedApps.isNotEmpty() && now - cachedAppsAtMs < 60_000L) {
             return cachedApps.take(limit)
@@ -305,6 +305,19 @@ class AnwinAccessibilityService : AccessibilityService() {
             "gmail" -> "com.google.android.gm"
             "maps", "googlemaps" -> "com.google.android.apps.maps"
             "whatsapp" -> "com.whatsapp"
+            "facebook", "fb" -> "com.facebook.katana"
+            "facebooklite", "fblite" -> "com.facebook.lite"
+            "instagram", "insta" -> "com.instagram.android"
+            "telegram" -> "org.telegram.messenger"
+            "snapchat" -> "com.snapchat.android"
+            "spotify" -> "com.spotify.music"
+            "twitter", "x" -> "com.twitter.android"
+            "netflix" -> "com.netflix.mediaclient"
+            "amazon" -> "in.amazon.mShop.android.shopping"
+            "flipkart" -> "com.flipkart.android"
+            "swiggy" -> "in.swiggy.android"
+            "zomato" -> "com.application.zomato"
+            "uber" -> "com.ubercab"
             "settings" -> "com.android.settings"
             else -> null
         }

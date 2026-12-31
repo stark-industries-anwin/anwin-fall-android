@@ -94,7 +94,7 @@ class GeminiAgent(
                     )
                 }
                 val installedApps = if (needShot || looksLikeAppLaunch(cleanGoal)) {
-                    svc?.listInstalledAppLabels(45).orEmpty()
+                    svc?.listInstalledAppLabels(200).orEmpty()
                 } else {
                     emptyList()
                 }
@@ -309,7 +309,7 @@ class GeminiAgent(
             appendLine("Respond ONLY with one valid JSON object matching:")
             appendLine("""{"thought":"short reason","say":"natural spoken reply","action":"ACTION_NAME","args":{...}}""")
             appendLine("Exact args for each action:")
-            appendLine("""- open_app: {"name":"Play Store"}  (pick the closest match from INSTALLED_APPS)""")
+            appendLine("""- open_app: {"name":"Play Store"}  (ALWAYS call open_app when asked to open/launch an app; never claim it is not installed before calling open_app and seeing it fail.)""")
             appendLine("""- tap: {"x":500,"y":500}  (normalized integer coords 0..1000)""")
             appendLine("""- swipe: {"x1":500,"y1":800,"x2":500,"y2":200,"duration_ms":350}""")
             appendLine("""- scroll: {"direction":"down"} or {"direction":"up"}""")
