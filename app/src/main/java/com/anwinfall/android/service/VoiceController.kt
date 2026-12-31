@@ -10,6 +10,7 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
 import com.anwinfall.android.data.AppState
 import com.anwinfall.android.data.LogLevel
 import com.anwinfall.android.security.SecureStore
@@ -19,7 +20,7 @@ import kotlin.math.abs
 
 /**
  * Hands-free toggle voice controller backed by SpeechRecognizer and natural
- * Gemini 3.8 TTS (falling back to offline Android TTS when offline/unavailable).
+ * Gemini 3.8 TTS (falling back to the best on-device TTS voice when offline or rate-limited).
  * Throttles mic RMS updates so Compose stays smooth and pauses recognition while
  * speaking so the mic never triggers on Anwin Fall's own voice.
  */
@@ -57,8 +58,26 @@ class VoiceController(
         tts = TextToSpeech(context.applicationContext) { status ->
             ttsReady = status == TextToSpeech.SUCCESS
             if (ttsReady) {
-                tts?.language = Locale.getDefault()
-                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                val engine = tts ?: return@TextToSpeech
+                val locale = Locale.getDefault()
+                engine.language = locale
+                engine.setSpeechRate(1.03f)
+                engine.setPitch(1.0f)
+                try {
+                    val best = engine.voices
+                        ?.filter { !it.isNetworkConnectionRequired && (it.locale.language == locale.language || it.locale.language == "en") }
+                        ?.maxWithOrNull(
+                            compareBy<Voice>(
+                                { it.locale == locale },
+                                { it.quality },
+                                { it.latency <= Voice.LATENCY_NORMAL },
+                            )
+                        )
+                    if (best != null) engine.voice = best
+                } catch (_: Exception) {
+                    // Keep default device voice.
+                }
+                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
                         ttsSpeaking = true
                     }
@@ -74,6 +93,10 @@ class VoiceController(
                 })
             }
         }
+    }
+
+    fun resetTtsCooldowns() {
+        geminiSpeaker.clearCooldowns()
     }
 
     private fun cancelPendingRestart() {

@@ -144,6 +144,17 @@ class AnwinFallUnitTest {
     }
 
     @Test
+    fun geminiTtsParsesRetryAfterAndFormatsErrors() {
+        val raw = """{"error":{"message":"Rate limit exceeded for model gemini-3.8-flash-lite-tts (limit: 10 requests per day on Free Tier). Please retry in 16h2m5s."}}"""
+        val clean = GeminiVoiceSpeaker.formatTtsError(429, raw, "secret-key")
+        assertTrue(clean.startsWith("HTTP 429:"))
+        assertFalse(clean.contains("{"))
+        assertEquals((16L * 3600L + 2L * 60L + 5L) * 1000L, GeminiVoiceSpeaker.parseRetryAfterMs(clean))
+        assertEquals(60_000L, GeminiVoiceSpeaker.parseRetryAfterMs("Please retry in 12s."))
+        assertEquals(30L * 60_000L, GeminiVoiceSpeaker.parseRetryAfterMs("limit exceeded per day on Free Tier"))
+    }
+
+    @Test
     fun updaterValidatesHttpsGitHubUrlsAndSha256() {
         assertTrue(
             GitHubAutoUpdater.isAllowedHttpsUrl(

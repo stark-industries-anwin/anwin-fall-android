@@ -88,6 +88,7 @@ class MainActivity : ComponentActivity() {
                         onClearLogs = { AppState.clearLogs() },
                         onSaveApiKey = { key ->
                             val saved = store.saveApiKey(key)
+                            voice.resetTtsCooldowns()
                             AppState.update { it.copy(hasApiKey = store.getApiKey().isNotBlank()) }
                             if (saved) {
                                 AppState.log("API key saved securely in Android Keystore.", LogLevel.OK)
@@ -97,6 +98,7 @@ class MainActivity : ComponentActivity() {
                         },
                         onClearApiKey = {
                             store.clearApiKey()
+                            voice.resetTtsCooldowns()
                             AppState.update { it.copy(hasApiKey = false) }
                             AppState.log("API key removed.", LogLevel.INFO)
                         },
